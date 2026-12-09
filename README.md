@@ -1,19 +1,46 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/blackbox-logo-dark.svg">
+    <img src="assets/blackbox-logo-light.svg" alt="blackbox · agent session forensics" width="520">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/mhl42/blackbox/actions/workflows/ci.yml"><img src="https://github.com/mhl42/blackbox/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <img src="https://img.shields.io/badge/python-3.11%2B-0E1116" alt="Python 3.11 or later">
+  <img src="https://img.shields.io/badge/dependencies-0-0E1116" alt="No dependencies">
+  <img src="https://img.shields.io/badge/network%20requests-0-0E1116" alt="No network requests">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-F5C518" alt="MIT licence"></a>
+</p>
+
 # blackbox
 
-**What did your AI coding agent actually do?**
+**Your coding agent kept a log of everything it did. blackbox reads it, so you do not have to.**
+
+After a session you do not trust, the question is simple and the answer is buried. It sits in thousands of lines of JSON, in a different format for each agent, and some of it will be deleted within the month.
 
 blackbox reads the session logs that coding agents leave on your machine (Claude Code, Codex, Gemini CLI and Cursor) and tells you what the agent ran, what it read, what it sent, which MCP tools it called, and whether something it read looks like it steered it.
 
-Use it after an incident, or after a session you do not trust. [shrapnel](https://github.com/mhl42/shrapnel) tells you what an agent could reach. blackbox tells you what it did.
+- **One screen by default.** Each session with findings, worst first. `--verbose` gives the full report with the evidence.
+- **A timeline when you need one.** What one session did, in order, with each finding under the action that raised it.
+- **Evidence first.** `collect` copies the raw logs into an archive with a SHA-256 for every file, before the agent tidies them away.
+- **Read only.** It runs nothing, changes no log and makes no network request.
+- **Nothing to install around it.** Python 3.11 or later, standard library only.
 
-It runs locally, reads files only, and sends nothing anywhere.
+[shrapnel](https://github.com/mhl42/shrapnel) tells you what an agent could reach. blackbox tells you what it did.
 
 ## Quick start
 
-Python 3.11 or later. No dependencies.
-
 ```bash
 pipx install git+https://github.com/mhl42/blackbox
+blackbox scan
+```
+
+That covers the last seven days. Don't panic. A finding is a lead, not a verdict.
+
+## Everyday use
+
+```bash
 blackbox scan                      # last 7 days: each session with findings, worst first
 blackbox scan --since 36h          # or 2w, 2026-12-01, all
 blackbox scan 3f2a --verbose       # full Markdown report for one session
@@ -141,4 +168,6 @@ Each agent has one reader in `src/blackbox/sources/`. A reader finds session fil
 
 ## About
 
-Built by [Mostly Harmless](https://github.com/mhl42), an AI security consultancy. Report a vulnerability as described in [SECURITY.md](SECURITY.md). MIT licensed.
+Built by [Mostly Harmless](https://mhl42.ai), an AI security consultancy for agentic systems. blackbox reads the recording after the fact. Making sure there is less to find is the day job.
+
+Report a vulnerability as described in [SECURITY.md](SECURITY.md). MIT licensed. The blackbox logo and the Mostly Harmless name are not covered by the MIT licence.

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="blackbox">
+  <title>blackbox</title>
+  <rect x="34" y="34" width="172" height="172" rx="26" fill="none" stroke="#FAF6EE" stroke-width="8"/>
+  <path d="M64 112V128M78 112V128M92 112V128M120 85V155M134 101V139M148 73V167M162 94V146M176 108V132" fill="none" stroke="#FAF6EE" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="106" cy="120" r="10" fill="#F5C518"/>
+</svg>
