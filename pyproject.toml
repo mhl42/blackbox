@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-blackbox"
+version = "0.1.0"
+description = "A flight recorder reader for AI coding agents: what the agent ran, read and sent"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Mostly Harmless" }]
+dependencies = []
+classifiers = [
+  "Environment :: Console",
+  "Topic :: Security",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+blackbox = "blackbox.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
