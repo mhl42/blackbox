@@ -258,6 +258,18 @@ def test_a_time_with_no_local_time_is_shown_in_utc_and_stops_no_report(home, mon
         "with --utc every time is UTC, and none is marked"
 
 
+@pytest.mark.parametrize("since,zone,shown", [("0001-01-01", "EST5", "1-01-01 00:00 UTC"),
+                                              ("9999-12-31T23:59:59Z", "JST-9", "9999-12-31 23:59 UTC")])
+def test_a_since_date_with_no_local_time_is_shown_in_utc(home, monkeypatch, since, zone, shown):
+    """The report says since when it reads. A date typed after --since that has no local time ended every command."""
+    fx.claude_clean(home)
+    monkeypatch.setenv("TZ", zone)
+    for argv in (["list"], ["scan"]):
+        done = run_cli(home, *argv, "--since", since)
+        assert done.returncode == 0 and done.stderr == b"", (argv, done.stderr.decode("utf-8", "replace"))
+    assert f"since {shown} · " in done.stdout.decode("utf-8").replace(" since 0001-", " since 1-")
+
+
 # Exit status
 
 def test_exit_status(home, capsys):
