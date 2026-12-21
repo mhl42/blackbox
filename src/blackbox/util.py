@@ -123,6 +123,24 @@ SECRET_SHAPES: list[tuple[str, re.Pattern | _PrivateKeys]] = [
     ("Docker access token", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}")),
     ("private key", _PrivateKeys()),
 ]
+# Where else a shape that begins with \b begins. \b puts it at the start of a word, so a token written after \n or \t
+# in a command ('machine hub\nhf_...'), after %22 in a URL or glued to curl's -u (-usk_live_...:) was shown. Each such
+# shape has a twin that begins right after one of these. Not after any other letter, digit or _: names in code hold
+# the same prefixes and run on into names of the same shapes (REGION_ and ASIA with 16 capitals, pnpm_ and 36 letters,
+# test_sk_live_ and a test name of 24 letters, cache_key_hf_ and 32 hex digits,
+# MAX_TOKEN_ and ya29. with a long identifier). The shape with \b stays as it was: a twin that begins
+# at a look-alike glued before a token (\nya29.<36 letters>-ya29.<token>) can run on into the token and end inside it,
+# and the shape still finds the token.
+_GLUED = (r"\\[nrt]", "%[0-9A-Fa-f]{2}", r"\s-u")
+
+
+def _after(start: str = "") -> str:
+    """Holds where one of _GLUED stands right before this place, or before `start` when the start is matched first."""
+    return "(?:" + "|".join(f"(?<={b}{start})" for b in _GLUED) + ")"
+
+
+SECRET_SHAPES += [(kind, re.compile(_after() + rx.pattern.removeprefix(r"\b")))
+                  for kind, rx in list(SECRET_SHAPES) if isinstance(rx, re.Pattern) and rx.pattern.startswith(r"\b")]
 # Where a match of each pattern can begin: at one of these, as written, or so many characters before it. A text
 # is searched for them and the pattern is tried only there, which costs next to nothing on a text without them.
 # tests/test_redaction.py holds this to what the patterns find on their own.
@@ -318,6 +336,9 @@ def _commands(rx: re.Pattern, text: str):
 _REDACTIONS: list[tuple[re.Pattern, str, tuple[tuple[str, ...], ...]]] = [(re.compile(rx), label, needs) for rx, label, needs in [
     (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
     (r"\b[sr]k_test_[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
+    # The two at the places of _GLUED as well, the start first: these are searched for over the whole text
+    ("eyJ" + _after("eyJ") + r"[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
+    ("[sr]k_test_" + _after("[sr]k_test_") + r"[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
     # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
     (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", "", (("authorization",),)),
     # Authorization: x and Authorization: ApiKey x, when x is long enough to be a token and not a word of prose
@@ -410,12 +431,24 @@ _V010_KEYED_NEEDS = ("pass", "secret", "token", "key")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
-    """(kind, fingerprint) for each credential-shaped value. The value itself is never returned."""
-    out = []
+    """(kind, fingerprint) for each credential-shaped value. The value itself is never returned.
+
+    A twin's match that runs on into a token its shape found is that token, which is reported as the shape found it.
+    """
+    out, found = [], {}
     for kind, rx in SECRET_SHAPES:
+        spans, k = found.get(kind), 0           # what the shape found, when rx is its twin
+        mine = []
         for m in _shape_matches(kind, rx, text):
+            if spans is not None:
+                while k < len(spans) and spans[k][1] <= m.start():
+                    k += 1
+                if k < len(spans) and spans[k][0] < m.end():
+                    continue
+            mine.append(m.span())
             value = m.material if isinstance(m, _Found) else m.group(0)
             out.append((kind, hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]))
+        found.setdefault(kind, mine)
     return out
 
 
