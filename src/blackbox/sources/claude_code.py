@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import time
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -25,11 +26,11 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
 
     A session is known by the name of its file. A transcript does not take the place of another because it carries
     its name: two files with one name in two folders are two sessions, and each says so in a note, unless they are
-    the same file twice. A folder that is a link is read when it leads to a folder inside the agent's own. A link
-    that leads out of it is not followed, and is listed as something that was not read.
+    the same file twice. A folder that is a link is read when it leads to a folder inside the agent's own. A project
+    folder that is a link out of it is not followed, and is listed as something that was not read.
     """
     named: dict[str, list[Path]] = {}           # file name -> the transcripts that carry it, in the order of paths
-    side: list[tuple[str, Path]] = []
+    side: list[tuple[str, Path, Path]] = []     # (session ID, sub-agent file, where the transcript of its session lies)
     unread: list[SessionRef] = []
     for root in roots(home, environ):
         if not root.is_dir():
@@ -38,14 +39,18 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
         for path in sorted(logs):
             parts = path.relative_to(root).parts
             if "subagents" in parts and len(parts) >= 4:
-                side.append((parts[-3], path))            # <project>/<session>/subagents/agent-x.jsonl
+                # <project>/<session>/subagents/agent-x.jsonl
+                side.append((parts[-3], path, path.parents[2] / f"{parts[-3]}.jsonl"))
             elif path.name.startswith("agent-"):
-                side.append((_first_session_id(path), path))  # older layout: beside the main transcript
+                sid = _first_session_id(path)     # older layout: beside the main transcript
+                side.append((sid, path, path.parent / f"{sid}.jsonl"))
             else:
                 named.setdefault(path.stem, []).append(path)
         for path in links:
             name = path.relative_to(root).as_posix()
-            unread.append(SessionRef(AGENT, name, [path], _link_time(path), {
+            # When the transcripts behind it were last written cannot be known without reading them, so it is taken
+            # to be new: a run with --since still says that it was not read.
+            unread.append(SessionRef(AGENT, name, [path], time.time(), {
                 "problem": f"{name} is a link that leads out of the agent's folders, and what lies there was not read",
             }))
     refs: dict[str, list[SessionRef]] = {}
@@ -57,27 +62,30 @@ def discover(home: Path, environ: dict) -> list[SessionRef]:
             for ref in refs[name]:
                 ref.extra["notes"] = [f"{len(paths)} files with different content carry this session ID. "
                                       "Each is read as a session of its own"]
-    for parent, path in side:
+    owner = {ref.paths[0]: ref for claims in refs.values() for ref in claims}
+    for parent, path, beside in side:
         claims = refs.get(parent) or refs.setdefault(path.stem, [SessionRef(AGENT, path.stem, [], 0.0)])
-        # Where two transcripts share the name, the one in whose folder the file lies. Else the last, as before.
-        beside = [ref for ref in claims if ref.paths and path.is_relative_to(ref.paths[0].parent)]
-        ref = max(beside, key=lambda ref: len(ref.paths[0].parts)) if beside else claims[-1]
+        # Where two transcripts share the name, the one where Claude Code puts the transcript of this sub-agent's
+        # session. Else the last, as before.
+        ref = owner.get(beside) or claims[-1]
         ref.paths.append(path)
         ref.mtime = max(ref.mtime, _mtime(path))
     return [ref for claims in refs.values() for ref in claims] + unread
 
 
 def _logs(root: Path) -> tuple[list[Path], list[Path]]:
-    """(every *.jsonl under root, every link there that leads out of the agent's folder).
+    """(every *.jsonl under root, every project folder that is a link out of the agent's folder).
 
     root.rglob("*.jsonl") named the same files, but it enters no folder that is a link and says nothing about it,
     so a project folder that was moved elsewhere and linked back was passed over. Here a folder that is a link is
     read when it leads to a folder inside the agent's own (~/.claude, or where the projects folder itself leads),
     and its files are named by their path through the link. A link that leads out of the agent's folder is not
     followed, as in collect: whoever can write a log folder can write a link, and behind it can lie the whole disk.
-    It is returned, so that a report says it was not read. A junction on Windows is followed wherever it leads, as
-    rglob() went through one and collect copies what lies behind one. Each folder is read once, whatever leads to
-    it, so neither can make a loop.
+    Where the project folders lie, such a link, to a folder or to nothing that can be seen, is returned, so that a
+    report says it was not read: it can hold transcripts. A link further down, such as a project's memory folder
+    kept with a person's other notes, and a link to a file or a device, are passed over, as rglob() passed them.
+    A junction on Windows is followed wherever it leads, as rglob() went through one and collect copies what lies
+    behind one. Each folder is read once, whatever leads to it, so neither can make a loop.
     """
     own = [Path(_real(root.parent)), Path(_real(root))]
     logs: list[Path] = []
@@ -125,7 +133,8 @@ def _logs(root: Path) -> tuple[list[Path], list[Path]]:
             if path in junctions or any(Path(real).is_relative_to(folder) for folder in own):
                 if os.path.isdir(path):
                     read(path, real)
-            elif not fnmatch(path.name, "*.jsonl"):     # one named as a log is read as a log, and that says what it is
+            elif (len(path.relative_to(root).parts) == 1 and (os.path.isdir(path) or not os.path.exists(path))
+                  and not fnmatch(path.name, "*.jsonl")):   # one named as a log is read as a log, and that says what it is
                 left.append(path)
     return logs, left
 
@@ -296,11 +305,3 @@ def _mtime(path: Path) -> float:
         return os.stat(path).st_mtime
     except OSError:
         return 0.0
-
-
-def _link_time(path: Path) -> float:
-    """When a link was made, or when the folder it leads to last changed, whichever is later."""
-    try:
-        return max(os.lstat(path).st_mtime, _mtime(path))
-    except OSError:
-        return _mtime(path)

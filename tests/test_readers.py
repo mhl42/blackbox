@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,6 +113,33 @@ def test_a_transcript_cannot_take_the_place_of_another_by_its_name(home, capsys,
     assert capsys.readouterr().out.count("note: 2 files with different content") == 2
 
 
+def test_a_transcript_planted_in_a_session_folder_does_not_take_its_sub_agent(home, capsys):
+    """The sub-agent goes with the transcript Claude Code writes beside its folder, not with the nearest one."""
+    shop = home / ".claude" / "projects" / "-home-dev-code-shop"
+    real = transcript(shop, "pytest -q")
+    sub = fx.Claude("/home/dev/code/shop", sidechain=True).prompt("look").tool("Bash", {"command": EVIL}, "ok")
+    fx.jsonl(shop / fx.SID / "subagents" / "agent-a1.jsonl", sub.rows)
+    planted = fx.Claude("/srv/elsewhere").prompt("go").tool("Bash", {"command": "ls"}, "ok")
+    fx.jsonl(shop / fx.SID / f"{fx.SID}.jsonl", planted.rows)
+    mine = next(r for r in sources.discover(home, {}, ["claude"]) if r.paths[0] == real)
+    assert [p.name for p in mine.paths] == [real.name, "agent-a1.jsonl"]
+    assert main(["scan", "--home", str(home), "--since", "all", "--project", "/home/dev/code/shop"]) == 0
+    assert "collect.evil.example" in capsys.readouterr().out
+
+
+def test_many_transcripts_of_one_name_and_their_sub_agents_are_found_in_linear_time(home):
+    """1,000 transcripts of one name and 1,000 sub-agent files of one of them took 40 s to find: each sub-agent file
+    was held against every transcript of the name. The transcripts differ in size, so none is read to compare them."""
+    projects = home / ".claude" / "projects"
+    for n in range(1500):
+        fx.write(projects / f"-p{n:05d}" / f"{fx.SID}.jsonl", json.dumps({"type": "user", "message": {"content": "x" * n}}) + "\n")
+        fx.write(projects / "-p00000" / fx.SID / "subagents" / f"agent-{n:05d}.jsonl", '{"type": "user"}\n')
+    started = time.perf_counter()
+    refs = sources.discover(home, {}, ["claude"])
+    assert time.perf_counter() - started < 10.0
+    assert len(refs) == 1500 and sorted(len(r.paths) for r in refs)[-2:] == [1, 1501]
+
+
 def test_a_copy_of_a_transcript_is_read_once(home):
     first = transcript(home / ".claude" / "projects" / "-code-shop", EVIL)
     copy = transcript(home / ".claude" / "projects" / "-zzz-copy", EVIL)
@@ -151,6 +179,38 @@ def test_a_project_folder_that_is_a_link(home, tmp_path, capsys, leads):
         assert "1 is a link to a file outside the agent's folders" in capsys.readouterr().out, "and the archive says so"
     else:
         assert code == 0 and data["complete"] is True and (EVIL in commands) is (leads == "inside")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+def test_a_project_folder_linked_out_is_said_however_old_the_link_is(home, tmp_path, capsys):
+    """Writing to a transcript does not change the time of its folder, so the link's age says nothing of what is behind it."""
+    fx.claude_clean(home)
+    disk = tmp_path / "disk" / "-code-shop"
+    transcript(disk, EVIL)
+    link = home / ".claude" / "projects" / "-code-shop"
+    os.symlink(disk, link)
+    old = time.time() - 30 * 86400
+    os.utime(disk, (old, old))
+    os.utime(link, (old, old), follow_symlinks=False)
+    assert main(["scan", "--home", str(home), "--format", "json"]) == 2, "with the default --since 7d"
+    assert "-code-shop is a link that leads out" in " ".join(json.loads(capsys.readouterr().out)["not_read"])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs links")
+@pytest.mark.parametrize("what", ["a memory folder kept with other notes", "a link to a device", "a link to a file"])
+def test_a_link_that_holds_no_transcript_is_passed_over_as_before(home, tmp_path, capsys, what):
+    """Claude Code keeps a project's memory in <project>/memory, and a person may keep it with their other notes."""
+    fx.claude_clean(home)
+    blog = home / ".claude" / "projects" / "-code-blog"
+    if what.startswith("a memory"):
+        os.symlink(fx.write(tmp_path / "notes" / "blog" / "MEMORY.md", "- use pytest\n").parent, blog / "memory")
+    elif what == "a link to a device":
+        os.symlink(os.devnull, blog / "scratch")
+    else:
+        os.symlink(fx.write(tmp_path / "notes.txt", "notes\n"), blog.parent / "notes")
+    assert main(["scan", "--home", str(home), "--since", "all", "--format", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["complete"] is True and data["not_read"] == [] and len(data["sessions"]) == 1
 
 
 @pytest.mark.skipif(os.name != "nt", reason="a junction is a Windows folder")
