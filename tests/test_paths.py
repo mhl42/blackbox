@@ -182,6 +182,14 @@ def test_a_long_run_of_home_folders_is_read_once():
     assert time.perf_counter() - start < 2
 
 
+def test_a_long_run_of_slashes_is_read_once():
+    """Each slash of the run was tried as the start of the home folder, to the end of the run: 400 KB took minutes."""
+    import time
+    show, start = PathDisplay("/Users/dev"), time.perf_counter()
+    assert show.text("echo " + "/" * 300_000 + " /Users/dev/a") == "echo " + "/" * 300_000 + " ~/a"
+    assert time.perf_counter() - start < 10
+
+
 def test_a_glued_home_never_reaches_a_report(home, capsys):
     t = fx.Claude(str(home / "code" / "shop"))
     t.prompt("build").tool("Bash", {"command": f"gcc -I{home}/include a.c && tar -C{home}/code -xf a.tar"})

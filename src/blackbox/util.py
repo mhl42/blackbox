@@ -664,7 +664,9 @@ def _home_pattern(home: str) -> re.Pattern | None:
     if home.startswith(("\\\\", "//")):  # a home on a network share
         return re.compile(r"(?<![\w.~\\/-])" + _NOT_A_HOST + r"[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END,
                           re.IGNORECASE)
-    return re.compile(_NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
+    # A run of slashes is tried from its first slash, and after a colon from its second too, as _NOT_A_HOST can stop
+    # the first. A later slash of the run never starts the first match: tried from each, 400 KB of slashes took minutes.
+    return re.compile(r"(?<![^:]/)" + _NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
 
 
 def _path_key(path: str) -> tuple[str, bool]:
