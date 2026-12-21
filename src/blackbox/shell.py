@@ -205,6 +205,8 @@ _ENV_DUMP = re.compile(r"\[(?:System\.)?Environment\]::GetEnvironmentVariables\(
 _MAX_NESTING = 30       # commands inside commands that are opened up, while the room below lasts
 _ROOM = 50_000          # characters of wrapped commands that are opened up for any command, and
 _ROOM_TIMES = 2         # this many times its own length for a longer one. Past that, they are read flat
+_ALIAS_ROOM = 10_000_000    # what aliases may put in place in a command and all it wraps: their characters, and
+_ALIAS_WORD = 10            # this many more for each word. 0.2.0 read 3,500,000 of that in 1.3 to 4.1 s, by the words
 # What stands before a command that another command wraps. Taken away, the innermost command is left to read.
 _WRAPS = re.compile(r"(?:^|(?<=[\s;&|(]))(?:sudo|doas|env|eval|exec|nohup|command|time|(?:ba|z|da|k|a)?sh|cmd|powershell|pwsh)"
                     r"(?:\.exe)?(?:\s+[-/]\w+)*\s+", re.IGNORECASE)
@@ -883,7 +885,8 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     """
     facts = CommandFacts()
     shell = shell.lower().removesuffix(".exe")
-    room = _room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command))]
+    # Two rooms: for the commands this one wraps, and for the words its aliases put in place.
+    room = _room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command)), _ALIAS_ROOM]
     if shell in _POWERSHELL or shell == "cmd":
         readings = [(True, room, False)]
     elif shell in _POSIX_SHELLS:
@@ -893,7 +896,7 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     elif not _looks_windows(command):
         readings = [(False, room, False)]
     else:
-        again = room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command))]
+        again = room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command)), _ALIAS_ROOM]
         readings = [(False, room, True), (True, again, True)]
     for windows, left, both in readings:
         found = CommandFacts()
@@ -905,11 +908,18 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     return facts
 
 
-def _aliased(words: list[str]) -> list[str]:
-    """Words with each alias the command itself defines put in place: alias zz=curl; zz -d @.env https://..."""
+def _aliased(facts: CommandFacts, words: list[str], room: list[int]) -> list[str]:
+    """Words with each alias the command itself defines put in place: alias zz=curl; zz -d @.env https://...
+
+    An alias of many words that is used many times makes a command the square of its length. So the words aliases
+    put in place have a room of their own, room[1], shared by the command and everything it wraps: _ALIAS_ROOM, in
+    which a word takes its characters and _ALIAS_WORD more. 0.2.0 took 1.3 s to read a third of that in words of
+    letters and up to 4.1 s in words of punctuation, so a command that was read whole quickly still is. An alias that
+    no longer fits is left as it was written, and the command is one that could not be read to its end."""
     if "alias" not in words:
         return words
     aliases: dict[str, list[str]] = {}
+    sizes: dict[str, int] = {}          # what each alias puts in place, counted as room[1] counts it
     out: list[str] = []
     first, defining = True, False
     for word in words:
@@ -919,12 +929,18 @@ def _aliased(words: list[str]) -> list[str]:
             continue
         if first:
             defining = word == "alias"
-            out.extend(aliases.get(word, [word]))
+            if sizes.get(word, 0) > room[1]:
+                facts.unread = True
+                out.append(word)
+            else:
+                room[1] -= sizes.get(word, 0)
+                out.extend(aliases.get(word, [word]))
         else:
             out.append(word)
             name, eq, value = word.partition("=")
             if defining and eq and name:
                 aliases[name] = [w for w in _posix_words(value) if w] or [word]
+                sizes[name] = sum(map(len, aliases[name])) + _ALIAS_WORD * len(aliases[name])
         first = False
     return out
 
@@ -990,7 +1006,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
         lifted = _JOINED_LINE.sub(r"\1", lifted)                # cu\<newline>rl is curl
     if not windows and "IFS" in lifted:
         lifted = _IFS.sub(" ", lifted)                          # curl${IFS}-d${IFS}@.env
-    words = _windows_words(lifted) if windows else _aliased(_posix_words(lifted.replace("\n", " ; ")))
+    words = _windows_words(lifted) if windows else _aliased(facts, _posix_words(lifted.replace("\n", " ; ")), room)
     parts = _split(words)
     nested, code, command, written = _documents(parts, heres, lifted, windows)  # `command`: the text the rules read
     # The rules that go by the text read it twice: as it stands, and as the shell takes it once quotes and escapes
