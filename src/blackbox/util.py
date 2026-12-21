@@ -398,6 +398,11 @@ def redact(text: str) -> str:
     is replaced, nothing finds its body. And main's own patterns are part of the union, so a report never shows a
     value that main's reports hid, whatever a newer pattern decides.
     """
+    return _leave_out(text, _hidden(text))
+
+
+def _hidden(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, kind) of what redact() leaves out of text."""
     low = _lower(text)
     spans = _hidden_v010(text, low)
     for kind, rx in SECRET_SHAPES:
@@ -415,7 +420,34 @@ def redact(text: str) -> str:
     if _held(low, _KEYED_NEEDS):
         for start, mid, end in _KEYED.finditer(text):
             spans.extend(_named_value(text, start, mid, _bare_end(text, mid, end)))
-    return _leave_out(text, spans)
+    return spans
+
+
+_AFTER_A_CUT = 1_000    # characters after a cut that are redacted with what is kept
+
+
+def redact_start(text: str, width: int, lead: str = "") -> str:
+    """lead and the first `width` characters of text, redacted, and nothing of what comes after them.
+
+    Cut first, a token loses the end it is known by. So the next 1,000 characters are redacted with what is kept, and
+    a match that runs on past the cut is left out up to it: a token of fixed length is found wherever it begins (the
+    longest, a DigitalOcean token, takes 71 characters). A label can be shorter than what it stands for, so the text
+    is cut by its own characters, not by the redacted ones: what lies after the cut is never shown. And what a report
+    leaves out of lead and the cut text, as they stand and with their white space run together as clip() runs it, is
+    left out as well, so a report of this shows nothing that a report of the cut text hid.
+    """
+    head = lead + text[:width]
+    spans = _hidden(head)
+    spans += [(len(lead) + a, len(lead) + min(b, width), label) for a, b, label in _hidden(text[:width + _AFTER_A_CUT])
+              if a < width]
+    words = list(re.finditer(r"\S+", head))
+    at: list[int] = []                          # where in head each character of the words run together stands
+    for k, word in enumerate(words):
+        if k:
+            at.append(words[k - 1].end())       # the space that stands for the white space between two words
+        at.extend(range(word.start(), word.end()))
+    spans += [(at[a], at[b - 1] + 1, label) for a, b, label in _hidden(" ".join(w.group() for w in words)) if b > a]
+    return _leave_out(head, spans)
 
 
 # What a shell runs next: a command after ;, &, | and the like. A substitution, a group, a path, a program that is
