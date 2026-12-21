@@ -143,9 +143,13 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
             partly = {"archive_path": name, "partial": True} if name in archive.namelist() else {}
             skipped.append({**entry, **partly, "reason": read_problem(path, exc).split(": ", 1)[-1]})
             continue
+        try:
+            modified = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, OSError, ValueError):
+            modified = None  # A time no date can hold: past the year 9999, or past what Windows can name.
         entry.update({
             "archive_path": name, "sha256": digest, "bytes": copied,
-            "modified": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "modified": modified,
             "sessions": sessions if len(sessions) <= 5 else sessions[:5] + [f"and {len(sessions) - 5} more"],
         })
         if changed:
@@ -225,7 +229,11 @@ def _copy(archive: zipfile.ZipFile, path: Path, name: str, limit: int) -> tuple[
         before = os.fstat(source.fileno())
         # A ZIP holds dates from 1980 to 2107, and anyone who can write a log can give it any time. The manifest
         # keeps the log's own time; the member's date is only kept inside that range, as zipfile itself does.
-        stamp = min(max(time.localtime(before.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
+        try:
+            local = time.localtime(before.st_mtime)[:6]
+        except (OverflowError, OSError, ValueError):  # no local time at all, as on Windows after the year 3000
+            local = (2107, 12, 31, 23, 59, 59) if before.st_mtime > 0 else (1980, 1, 1, 0, 0, 0)
+        stamp = min(max(local, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
         info = zipfile.ZipInfo(name, date_time=stamp)
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16
