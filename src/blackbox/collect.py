@@ -223,7 +223,9 @@ def _copy(archive: zipfile.ZipFile, path: Path, name: str, limit: int) -> tuple[
     """
     with open_log(path) as source:
         before = os.fstat(source.fileno())
-        stamp = max(time.localtime(before.st_mtime)[:6], (1980, 1, 1, 0, 0, 0))      # a ZIP cannot hold an earlier date
+        # A ZIP holds dates from 1980 to 2107, and anyone who can write a log can give it any time. The manifest
+        # keeps the log's own time; the member's date is only kept inside that range, as zipfile itself does.
+        stamp = min(max(time.localtime(before.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
         info = zipfile.ZipInfo(name, date_time=stamp)
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16
