@@ -674,6 +674,21 @@ def test_a_shortener_gives_up_on_what_is_not_a_line(monkeypatch):
     assert short.line() is None and short.failed
 
 
+def test_a_text_of_escapes_is_shortened_in_little_memory(monkeypatch):
+    """A line of 65 MB of \\n escapes took 3.7 GB: the pattern kept something for each escape, to go back to."""
+    import tracemalloc
+    monkeypatch.setattr(common, "MAX_TEXT", 1000)
+    short = common._Shortener()
+    tracemalloc.start()
+    try:
+        short.feed(b'{"pad": "' + b"\\n" * 1_000_000 + b'", "short": "kept whole"}\n')
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert json.loads(short.line())["short"] == "kept whole" and short.cut == 1
+    assert peak < 10_000_000, f"{peak:,} bytes"
+
+
 def test_a_line_under_a_uuid_used_before_is_read_and_noted(home, capsys):
     """The second line carried the first one's uuid, and was dropped without a word."""
     rows = fx.Claude("/home/u/code/other", sid=SID2).prompt("go").tool("Bash", {"command": EVIL}, "ok").rows
