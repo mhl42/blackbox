@@ -84,6 +84,20 @@ def test_a_log_dated_past_what_a_zip_can_hold_is_still_collected(home, tmp_path,
     assert code == 0
 
 
+def test_a_log_dated_before_1970_keeps_its_time_in_the_manifest(home, tmp_path, capsys):
+    """Windows gives no time before 1970 through fromtimestamp() or localtime(); the log is copied all the same."""
+    log = fx.claude_incident(home)
+    when = datetime(1960, 6, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(log, (when, when))
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] == "1960-06-01T00:00:00Z"
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (1980, 1, 1, 0, 0, 0)
+    assert code == 0
+
+
 def test_a_log_dated_past_what_any_date_can_hold_is_still_collected(home, tmp_path, capsys, monkeypatch):
     """A file system such as tmpfs or NTFS keeps times past the year 9999, where no date (and on Windows no
     local time after the year 3000) can be made. Such a log is still copied; the manifest says the time is unknown."""

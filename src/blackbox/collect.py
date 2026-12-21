@@ -10,7 +10,7 @@ import re
 import time
 import unicodedata
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
@@ -21,6 +21,7 @@ from .util import PathDisplay
 MAX_DATABASE = 1_000_000_000    # bytes. A larger chat database is listed but not copied
 MAX_LOG = 64_000_000_000        # bytes. A log is copied whatever its size, short of this
 _DATABASES = (".vscdb", ".db", ".sqlite", ".sqlite3")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Characters a name cannot hold on Windows, and names Windows keeps for devices. Built here, not typed into the file.
 _UNSAFE = re.compile("[" + re.escape('\\:*?"<>|') + chr(0) + "-" + chr(31) + "]")
 _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNORECASE)
@@ -144,9 +145,10 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
             skipped.append({**entry, **partly, "reason": read_problem(path, exc).split(": ", 1)[-1]})
             continue
         try:
-            modified = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        except (OverflowError, OSError, ValueError):
-            modified = None  # A time no date can hold: past the year 9999, or past what Windows can name.
+            # Counted from 1970 rather than through fromtimestamp(), which Windows refuses before 1970 and after 3000.
+            modified = (_EPOCH + timedelta(seconds=mtime)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, ValueError):
+            modified = None  # A time no date can hold: before the year 1 or past the year 9999.
         entry.update({
             "archive_path": name, "sha256": digest, "bytes": copied,
             "modified": modified,
