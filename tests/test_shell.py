@@ -433,8 +433,9 @@ LIMIT = 15.0       # seconds: many times what each takes, far below what each to
     ("cat <<EOF\n" * 20_000 + "EOF\n" * 20_000, "bash"),
     ("echo $((" * 30_000, "bash"),
     ("# <<EOF " * 20_000, "bash"),
+    ('token=\\"' + '\\\\\\"' * 50_000, "bash"),                               # 55 s: each quote followed to the end
 ], ids=["here-string openers", "x=a=a", "bash -c with 40,000 words", "curl and http", "20,000 hosts",
-        "here-document openers and closers", "arithmetic openers", "comments"])
+        "here-document openers and closers", "arithmetic openers", "comments", "escaped quotes"])
 def test_a_long_command_is_read_within_an_absolute_limit(command, kind):
     started = time.perf_counter()
     shell.analyse(command, kind)
