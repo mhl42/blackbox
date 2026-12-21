@@ -181,6 +181,8 @@ KEPT = [
     # -p and -u are options of other commands too
     "find /var/lib/mysql -print -name '*.ibd'",
     "find /etc/mysql -path '*conf*' -type f",
+    "timeout 30 ls /usr/bin/curl -u 1000:1000 image", "ssh db.example.com tar -C /opt/mysql -pxf backup.tar",
+    "docker exec -w /var/lib/mysql db ls -pla", 'sudo du -sh "/opt/my tools/mysql" -pla',
     "mysql -h db -P3306 -u root shop",
     "mysql -u root -p shop",
     "pip install mysql-connector-python -q -proxy",
@@ -379,6 +381,38 @@ def test_a_fake_key_does_not_hide_a_command_in_any_report(home, capsys):
 ])
 def test_only_the_value_is_taken_out(text, shown):
     assert redact(text) == shown
+
+
+@pytest.mark.parametrize("text", [
+    "docker exec db /usr/bin/mysql -u root -p{} shop", "env LANG=C /usr/bin/mysql -u root -p{} shop",
+    "time /usr/bin/mysqldump -uroot -p{} shop > dump.sql", "timeout 30 /usr/bin/curl -u admin:{} https://api.example.com/v1",
+    "LANG=C /usr/local/bin/curl --user admin:{} https://api.example.com/v1",
+    "if true; then /usr/bin/curl -u admin:{} https://api.example.com/v1; fi",
+    '"/opt/my tools/curl" -u admin:{} https://api.example.com/v1',
+    '& "C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysql.exe" -u root -p{} shop',
+    "if ($true) { C:\\Tools\\curl.exe -u admin:{} https://api.example.com/v1 }",
+    "ssh ops@10.0.0.9 /usr/bin/redis-cli -a {} ping", "echo x | xargs /usr/bin/sshpass -p {} ssh deploy@10.0.0.5 uptime",
+    "{ /usr/bin/mongosh -u admin -p {} shop; }", "'/opt/my tools/docker' login -u dev -p {} registry.example.com",
+    "sudo env /usr/local/bin/aws configure set aws_secret_access_key {}", "nohup ./bin/http -a deploy:{} https://api.example.com",
+])
+def test_a_program_named_by_its_path_is_read_after_the_words_that_run_it(text):
+    """A path stands where a command begins after NAME=value, after time, env or the then of an if, after timeout 30,
+    ssh host or docker exec db, and after a quote that it opens. Only after sudo was it read there."""
+    secret = made(16)
+    out = redact(text.replace("{}", secret))
+    assert secret not in out and "<redacted>" in out, out
+
+
+@pytest.mark.parametrize("unit", ["a={", "a=", "{a=b", "a={b ", "ssh a{", "ssh a{b ", "env ", "time ", "timeout 1 ",
+                                  "docker exec -it db ", "A=1 ", "sudo ", "; ", "{ "])
+def test_the_words_before_a_program_are_read_in_time(unit):
+    """A long run of what may stand before a program, and a program after each of many. Split at every brace, a value
+    of a={a={... was read in 2 ** n ways: 24 of them took seconds."""
+    import time
+    for text in (unit * 1_000 + " x /usr/bin/mysql -pS3cret shop", (unit + "/usr/bin/curl -u a:b ") * (400_000 // (len(unit) + 22))):
+        started = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - started < 15.0, (unit, len(text))
 
 
 def test_a_value_that_only_begins_like_a_pointer_is_hidden():

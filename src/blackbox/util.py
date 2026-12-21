@@ -253,32 +253,61 @@ _NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|p
 
 def _command(names: str) -> str:
     """Starts the pattern of a command line. The name comes first so that a text without it costs next to nothing;
-    _is_command_word() then says whether the name found is the command's own word."""
-    return rf"(?P<command>(?i:{names})(?:\.exe)?)(?=\s)"
+    _is_command_word() then says whether the name found is the command's own word. The quote that closes a path
+    may follow the name: "/opt/my tools/curl" -u deploy:..."""
+    return rf"(?P<command>(?i:{names})(?:\.exe)?)[\"']?(?=\s)"
 
 
-def _is_command_word(text: str, at: int) -> bool:
+# What stands before a program where a command begins: the start of the text, an operator, an opening brace or
+# sudo. Then NAME=value, a word that runs the command after it (`time`, `env`, the `then` of an `if`), and a word that
+# runs a command after one more word: `timeout 30`, `ssh host`, `docker exec -it db`. A path after any other word is
+# that word's argument, as in `find /var/lib/mysql -print` and `tar -C /opt/mysql -p`. A value, and the word after
+# timeout or ssh, is taken whole (*+, ++): split at each brace in it, as a new word may begin after a brace, a value
+# of a={a={a={... was read in 2 ** n ways.
+_PART = r"[^\s;|&(\"'`]"
+_RUN_UP = (r"(?:[ \t]*(?<![^\s;|&(`{])(?:[A-Za-z_]\w*=" + _PART + r"*+"
+           r"|(?:doas|env|time|nohup|nice|exec|command|xargs|then|do|else|elif|if|while|until)(?!" + _PART + r")"
+           r"|(?:timeout|ssh|(?:docker|podman|nerdctl)[ \t]+exec)(?:[ \t]+-[\w=-]+)*[ \t]+(?!-)" + _PART + r"++))*$")
+# Each way in starts with a character of its own, so that a search skips from one such character to the next. The
+# start of the text is tried apart: as one more way in, it made the search try every character.
+_BEFORE_A_PROGRAM = re.compile(r"(?:;|\||&|\(|`|\{|\n|sudo(?<![\w-]sudo))" + _RUN_UP)
+_AT_THE_START = re.compile(_RUN_UP)
+_LONGEST_RUN_UP = 300   # characters of such words before a program that are looked at
+
+
+def _is_command_word(text: str, at: int, end: int) -> bool:
     """True when the name at `at` is a word of its own, or the end of a path that stands where a command begins.
 
-    /var/lib/mysql in `find /var/lib/mysql -print` is neither, and nor is https in https://host.
+    /var/lib/mysql in `find /var/lib/mysql -print` is neither, and nor is https in https://host. The name ends at
+    `end`. A quote there closes a path in quotes, which begins at the quote that opens it: "/opt/my tools/curl".
     """
+    quote = text[end] if text[end] in "\"'" else ""
     if not at:
-        return True
+        return not quote
     before = text[at - 1]
     if before not in "/\\":
-        return not (before.isalnum() or before in "_.$~-")
-    while at and not (text[at - 1].isspace() or text[at - 1] in ";|&(\"'`"):
-        at -= 1
+        return not quote and not (before.isalnum() or before in "_.$~-")
+    if quote:
+        opened = text.rfind(quote, 0, at)
+        if opened < 0 or text.find("\n", opened, at) >= 0:
+            return False
+        at = opened
+    else:
+        while at and not (text[at - 1].isspace() or text[at - 1] in ";|&(\"'`"):
+            at -= 1
     while at and text[at - 1] in " \t":
         at -= 1
-    return not at or text[at - 1] in ";|&(`\n" or bool(re.search(r"(?<![\w-])sudo$", text[max(0, at - 5):at]))
+    if not at or text[at - 1] in ";|&(`{\n":
+        return True
+    lo = at - _LONGEST_RUN_UP
+    return bool(_BEFORE_A_PROGRAM.search(text, max(0, lo), at)) or (lo <= 0 and bool(_AT_THE_START.match(text, 0, at)))
 
 
 def _commands(rx: re.Pattern, text: str):
     """The matches of a command-line pattern whose first word is a command word."""
     pos = 0
     while m := rx.search(text, pos):
-        ok = _is_command_word(text, m.start())
+        ok = _is_command_word(text, m.start(), m.end("command"))
         pos = max(m.end(), m.start() + 1) if ok else m.start() + 1
         if ok:
             yield m
