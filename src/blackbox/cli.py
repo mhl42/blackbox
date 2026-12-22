@@ -92,7 +92,7 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float, list[str]]:
                 raise _stop(str(exc))
             cutoff = since.timestamp()
             refs = [r for r in found if r.mtime >= cutoff]
-            scope = f"since {since.astimezone(timezone.utc if args.utc else None).strftime('%Y-%m-%d %H:%M')}"
+            scope = f"since {Clock(args.utc).day(since)}"
     return refs, home, scope, cutoff, problems
 
 

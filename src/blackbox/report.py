@@ -19,18 +19,32 @@ class Clock:
     def __init__(self, utc: bool = False):
         self.utc = utc
 
-    def _local(self, ts: datetime) -> datetime:
-        return ts.astimezone(timezone.utc) if self.utc else ts.astimezone()
+    def _local(self, ts: datetime) -> tuple[datetime, str]:
+        """The time as the report shows it, and the zone to write after it when that is not the report's own.
+
+        A log can carry a time that has no local time: one at the edge of what a date can hold, where the local
+        time lies a day past the edge, and on Windows any time before 1970. Such a time is shown in UTC and says so.
+        """
+        if not self.utc:
+            try:
+                return ts.astimezone(), ""
+            except (OverflowError, OSError, ValueError):
+                return ts.astimezone(timezone.utc), " UTC"
+        return ts.astimezone(timezone.utc), ""
+
+    def _show(self, ts: datetime, form: str) -> str:
+        local, zone = self._local(ts)
+        return local.strftime(form) + zone
 
     def day(self, ts: datetime | None) -> str:
-        return self._local(ts).strftime("%Y-%m-%d %H:%M") if ts else "time unknown"
+        return self._show(ts, "%Y-%m-%d %H:%M") if ts else "time unknown"
 
     def time(self, ts: datetime | None, seconds: bool = False) -> str:
-        return self._local(ts).strftime("%H:%M:%S" if seconds else "%H:%M") if ts else "--:--"
+        return self._show(ts, "%H:%M:%S" if seconds else "%H:%M") if ts else "--:--"
 
     def until(self, start: datetime | None, end: datetime | None) -> str:
         """The end of a span. A session can be picked up again days later, and then the day matters."""
-        same_day = start and end and self._local(start).date() == self._local(end).date()
+        same_day = start and end and self._local(start)[0].date() == self._local(end)[0].date()
         return self.time(end) if same_day or not end else self.day(end)
 
     def iso(self, ts: datetime | None) -> str | None:
