@@ -37,6 +37,7 @@ _BEFORE_REGEX = {"return", "typeof", "void", "delete", "in", "of", "instanceof",
                  "yield", "await"}
 _HEADS = {"if", "while", "for", "with"}     # if (x) /re/.test(s): after the bracket of one of these a statement begins
 _MAX_HELPERS = 64         # stored helpers whose reading is remembered
+_MAX_HELPER_TEXT = 8_000_000  # characters of stored helpers that are read in one session, each reading counted
 _MAX_DEPTH = 40           # brackets inside brackets in one argument. Deeper than this was not written to be read.
 _MAX_SCRIPT = 2_000_000   # characters
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -62,11 +63,23 @@ class Script:
     helpers: set[str] = field(default_factory=set)      # tools reached through a stored helper whose source is known
 
 
+class Helpers(dict):
+    """What each stored helper of a session was read as, and how many characters of helpers may still be read.
+
+    More helpers than are remembered, called in turn, are each read again at every call: 65 of them in 2.3 MB of log
+    took 223 s. Past the room, a helper that is not remembered is not read, and its script is "not followed".
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.room = _MAX_HELPER_TEXT
+
+
 class _Stop(Exception):
     """The text does not read as JavaScript, as far as this file reads JavaScript."""
 
 
-def read_script(source: str, stored: dict | None = None, helpers: dict | None = None) -> Script:
+def read_script(source: str, stored: dict | None = None, helpers: Helpers | None = None) -> Script:
     """The tool calls a script makes. `stored` carries store(key, value) from one script of a session to the next.
 
     `helpers` remembers what each stored helper was read as, so a helper is read once however often it is run.
@@ -76,7 +89,7 @@ def read_script(source: str, stored: dict | None = None, helpers: dict | None = 
         script.opaque = True
         return script
     try:
-        _Reader(source, script, {} if stored is None else stored, {} if helpers is None else helpers).scan(0, len(source), 0)
+        _Reader(source, script, {} if stored is None else stored, Helpers() if helpers is None else helpers).scan(0, len(source), 0)
     except (_Stop, RecursionError):
         script.opaque = True
     return script
@@ -94,7 +107,7 @@ def known(value: object) -> bool:
 
 
 class _Reader:
-    def __init__(self, source: str, script: Script, stored: dict, helpers: dict):
+    def __init__(self, source: str, script: Script, stored: dict, helpers: Helpers):
         self.s, self.script, self.stored, self.helpers = source, script, stored, helpers
         self.pairs = _pairs(source)
 
@@ -378,8 +391,11 @@ class _Reader:
             return False
         # Read once. A script can run one helper thousands of times, and a session can run it from every script.
         if source not in self.helpers:
+            if len(source) > self.helpers.room:
+                return False                                # eval is then what it always is: a script not followed
+            self.helpers.room -= len(source)
             if len(self.helpers) >= _MAX_HELPERS:
-                self.helpers.clear()
+                del self.helpers[next(iter(self.helpers))]  # the one read first
             inner = read_script(source, {})
             followed = not (inner.opaque or inner.helpers or not inner.calls)
             self.helpers[source] = frozenset(call.name for call in inner.calls) if followed else None

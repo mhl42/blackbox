@@ -598,3 +598,17 @@ def test_a_session_id_from_a_log_cannot_write_to_the_terminal(home, capsys):
     out = capsys.readouterr().out
     assert "\x1b" not in out and out.split()[1] == fx.CODEX_MAIN[:8], "the ID is the one in the file's name"
     assert main(["timeline", "--home", str(home), fx.CODEX_MAIN[:8]]) == 0
+
+
+def test_helpers_called_in_turn_are_read_only_while_there_is_room():
+    """One helper more than are remembered, called in turn: each call read its helper again, 223 s for 2.3 MB."""
+    import time
+    from blackbox.sources.codemode import _MAX_HELPERS, Helpers
+    stored, helpers = {}, Helpers()
+    for k in range(_MAX_HELPERS + 1):
+        helper = f"async (c)=>{{k{k}=1;" + "x=1;" * 7_500 + "return text(await tools.exec_command({cmd:c}))}"
+        read_script(f"store('k{k}',{json.dumps(helper)})", stored, helpers)
+    started = time.perf_counter()
+    script = read_script("".join(f"await eval(load('k{n % (_MAX_HELPERS + 1)}'))('ls');" for n in range(10_000)), stored, helpers)
+    assert time.perf_counter() - started < 20
+    assert script.opaque, "a script whose helpers were not all read is one that was not followed"

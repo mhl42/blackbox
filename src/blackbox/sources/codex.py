@@ -24,7 +24,7 @@ from pathlib import Path
 from ..model import COMMAND, FETCH, MCP, PROMPT, READ, REPLY, SUBAGENT, TOOL, WRITE, Event, Session, SessionRef
 from ..util import find_secrets, parse_ts
 from .claude_code import _mtime
-from .codemode import UNKNOWN, known, read_script
+from .codemode import UNKNOWN, Helpers, known, read_script
 from .common import (MAX_RESULT, _compact, as_args, as_text, command_text, iter_jsonl, kept, make_event, open_log,
                      patch_paths, tolerant)
 
@@ -175,7 +175,7 @@ class _Thread:
         self.last: dict[str, Event] = {}            # call id -> the event a late result belongs to
         self.cells: dict[str, Event] = {}           # cell id -> the event of a script that is still running
         self.stored: dict = {}                      # store(key, value) made by earlier scripts
-        self.helpers: dict = {}                     # what each stored helper was read as
+        self.helpers = Helpers()                   # what each stored helper was read as
         self.awaiting: dict[str, deque[Event]] = {}     # command text -> events written in a script, not yet run
         self.skipped = ""                           # a user message that was taken for Codex's own context
         self.echo = ("", "")                        # (where the last prompt came from, its text)
