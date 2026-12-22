@@ -10,7 +10,7 @@ import re
 import time
 import unicodedata
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
@@ -21,6 +21,7 @@ from .util import PathDisplay
 MAX_DATABASE = 1_000_000_000    # bytes. A larger chat database is listed but not copied
 MAX_LOG = 64_000_000_000        # bytes. A log is copied whatever its size, short of this
 _DATABASES = (".vscdb", ".db", ".sqlite", ".sqlite3")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Characters a name cannot hold on Windows, and names Windows keeps for devices. Built here, not typed into the file.
 _UNSAFE = re.compile("[" + re.escape('\\:*?"<>|') + chr(0) + "-" + chr(31) + "]")
 _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNORECASE)
@@ -145,9 +146,14 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
             partly = {"archive_path": name, "partial": True} if name in archive.namelist() else {}
             skipped.append({**entry, **partly, "reason": read_problem(path, exc).split(": ", 1)[-1]})
             continue
+        try:
+            # Counted from 1970 rather than through fromtimestamp(), which Windows refuses before 1970 and after 3000.
+            modified = (_EPOCH + timedelta(seconds=mtime)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, ValueError):
+            modified = None  # A time no date can hold: before the year 1 or past the year 9999.
         entry.update({
             "archive_path": name, "sha256": digest, "bytes": copied,
-            "modified": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "modified": modified,
             "sessions": sessions if len(sessions) <= 5 else sessions[:5] + [f"and {len(sessions) - 5} more"],
         })
         if changed:
@@ -225,7 +231,13 @@ def _copy(archive: zipfile.ZipFile, path: Path, name: str, limit: int) -> tuple[
     """
     with open_log(path) as source:
         before = os.fstat(source.fileno())
-        stamp = max(time.localtime(before.st_mtime)[:6], (1980, 1, 1, 0, 0, 0))      # a ZIP cannot hold an earlier date
+        # A ZIP holds dates from 1980 to 2107, and anyone who can write a log can give it any time. The manifest
+        # keeps the log's own time; the member's date is only kept inside that range, as zipfile itself does.
+        try:
+            local = time.localtime(before.st_mtime)[:6]
+        except (OverflowError, OSError, ValueError):  # no local time at all, as on Windows after the year 3000
+            local = (2107, 12, 31, 23, 59, 59) if before.st_mtime > 0 else (1980, 1, 1, 0, 0, 0)
+        stamp = min(max(local, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
         info = zipfile.ZipInfo(name, date_time=stamp)
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16

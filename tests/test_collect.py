@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
@@ -65,6 +66,61 @@ def test_the_hash_is_of_the_copy_even_when_the_log_grows(home, tmp_path, capsys,
     assert entry["changed_while_copied"] is True and "changed while it was copied" in out
     assert code == 0, "a log that grew is still a whole copy of what was read"
     assert "changed_while_copied" not in next(e for e in manifest["files"] if e is not entry)
+
+
+def test_a_log_dated_past_what_a_zip_can_hold_is_still_collected(home, tmp_path, capsys):
+    """A ZIP holds dates up to 2107. One log with a later time, which whoever writes the log can set, kept the
+    whole archive from being written."""
+    log = fx.claude_incident(home)
+    when = datetime(2200, 6, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(log, (when, when))
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] == "2200-06-01T00:00:00Z", "the manifest keeps the log's own time"
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (2107, 12, 31, 23, 59, 58)  # a ZIP keeps even seconds
+        assert z.read(entry["archive_path"]) == log.read_bytes()
+    assert code == 0
+
+
+def test_a_log_dated_before_1970_keeps_its_time_in_the_manifest(home, tmp_path, capsys):
+    """Windows gives no time before 1970 through fromtimestamp() or localtime(); the log is copied all the same."""
+    log = fx.claude_incident(home)
+    when = datetime(1960, 6, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(log, (when, when))
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] == "1960-06-01T00:00:00Z"
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (1980, 1, 1, 0, 0, 0)
+    assert code == 0
+
+
+def test_a_log_dated_past_what_any_date_can_hold_is_still_collected(home, tmp_path, capsys, monkeypatch):
+    """A file system such as tmpfs or NTFS keeps times past the year 9999, where no date (and on Windows no
+    local time after the year 3000) can be made. Such a log is still copied; the manifest says the time is unknown."""
+    log = fx.claude_incident(home)
+    real_fstat = collect_module.os.fstat
+
+    def far_future(fd):
+        status = real_fstat(fd)
+        if os.path.samestat(status, os.stat(log)):
+            fields = list(status)
+            fields[8] = 320_000_000_000  # st_mtime, in the year 12110
+            return os.stat_result(fields, {"st_mtime": 320_000_000_000.0})
+        return status
+
+    monkeypatch.setattr(collect_module.os, "fstat", far_future)
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] is None
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (2107, 12, 31, 23, 59, 58)
+        assert z.read(entry["archive_path"]) == log.read_bytes()
+    assert code == 0
 
 
 @pytest.mark.parametrize("path,home,name", [
