@@ -520,3 +520,48 @@ def test_a_gemini_id_that_differs_from_the_file_name_is_noted(home, capsys):
     assert main(["timeline", "92f6", "--home", str(home), "--utc"]) == 0
     out = capsys.readouterr().out
     assert "another session ID" in out and "0199aaaa-not-this-file<U+001B>" in out and "\x1b" not in out
+
+
+def test_a_token_in_a_gemini_id_is_hidden_before_the_id_is_cut(home, capsys):
+    """The note keeps 120 characters of the ID. Cut first, a token lost the end that made it one and was shown."""
+    import json
+    path = fx.gemini_session(home)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sessionId"] = "x" * (119 - (len(fx.TOKEN) - 8)) + " " + fx.TOKEN     # the cut takes the last 8 characters
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for argv in (["timeline", "92f6", "-v"], ["scan", "--since", "all", "--format", "json"]):
+        assert main([*argv, "--home", str(home)]) == 0
+        out = capsys.readouterr().out
+        assert fx.TOKEN[4:20] not in out and "another session ID" in out and "<redacted GitHub token>" in out, argv
+
+
+@pytest.mark.parametrize("before, token", [
+    (980, "AK" + "IA" + "QWERTYUIOPASDFGH"), (961, "np" + "m_" + "Q7aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3w"),
+    (975, "AI" + "za" + "Q7aB3cD4eF5gH6iJ7kL8mN9oP0qR1sT2uV3"),
+])
+def test_nothing_after_the_cut_of_a_gemini_id_is_noted(home, capsys, before, token):
+    """A long token shape is replaced by a short label. Cut by the redacted characters, the note took in what lay
+    long after the first 120 characters of the ID: a token that the cut at 1,000 characters had made too short."""
+    import json
+    path = fx.gemini_session(home)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sessionId"] = ("sk-" + "ant-" + "a" * 973)[:before] + " " + token
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for argv in (["timeline", "92f6", "-v"], ["scan", "--since", "all", "--format", "json"]):
+        assert main([*argv, "--home", str(home)]) == 0
+        out = capsys.readouterr().out
+        assert token[4:14] not in out and "another session ID" in out, argv
+
+
+def test_a_long_gemini_id_is_noted_in_time(home):
+    """The note is redacted from the first 1,120 characters of the ID. Redacted whole, an ID of 400,000 characters of
+    -eyJ took more than a minute, and `list` reads every session."""
+    import json
+    import time
+    path = fx.gemini_session(home)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["sessionId"] = "-eyJ" * 100_000
+    path.write_text(json.dumps(data), encoding="utf-8")
+    started = time.perf_counter()
+    session, _ = load(home, "gemini")
+    assert time.perf_counter() - started < 15.0 and "another session ID" in session.notes[0]
