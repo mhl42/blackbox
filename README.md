@@ -163,7 +163,7 @@ Log formats follow each tool's behaviour as of December 2026. They are not stabl
 | --- | --- |
 | 0 | Every log that was found was read. Findings do not change the status unless you pass `--fail-on` |
 | 1 | `--fail-on` was given, and a finding is at or above that severity |
-| 2 | Something could not be read or done: a log, an agent's folder, a session you named. With `--fail-on`, one unreadable line, or one tool result that was cut, is enough |
+| 2 | Something could not be read or done: a log, an agent's folder, a session you named. Also when blackbox itself stops with an error. With `--fail-on`, one unreadable line, or one tool result that was cut, is enough |
 
 When 1 and 2 both apply, the status is 2. A scan with a gap cannot vouch for what is in the gap, so it must never pass for a clean one.
 

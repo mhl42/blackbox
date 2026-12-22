@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from .analyse import analyse
 from .collect import AGENT_FOLDERS, ArchiveError, collect, logged_home
 from .model import Session, SessionRef, Severity
 from .report import Clock, not_read, render_list, render_markdown, render_text, render_timeline, to_dict
-from .util import PathDisplay, is_under, parse_since
+from .util import PathDisplay, is_under, parse_since, redact, visible
 
 
 def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
@@ -146,7 +147,26 @@ def _safe_streams() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run a command. An error nobody foresaw ends with status 2, as anything that could not be read does: Python's own
+    status for it is 1, which says that --fail-on found something."""
     _safe_streams()
+    try:
+        return _run(argv)
+    except BrokenPipeError:         # `blackbox list | head`: the reader has gone, and nothing more can be written
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        return 2
+    except Exception:
+        # The text of an error can hold text from a log.
+        for line in traceback.format_exc().splitlines():
+            print(visible(redact(line)), file=sys.stderr)
+        print("blackbox: stopped by an error of its own. Nothing can be said about these logs.", file=sys.stderr)
+        return 2
+
+
+def _run(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(
         prog="blackbox",
         description="Read the session logs of AI coding agents: what the agent ran, read and sent, and whether "

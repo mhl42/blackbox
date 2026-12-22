@@ -755,3 +755,14 @@ def test_a_copy_of_a_line_is_still_read_once(home):
     fx.jsonl(home / ".claude" / "projects" / "-code-other" / f"{SID2}.jsonl", rows + rows)
     session = sources.parse(sources.discover(home, {}, ["claude"])[0])
     assert [e.text for e in session.events if e.kind == COMMAND] == ["ls"] and not session.notes
+
+
+def test_an_error_of_its_own_is_not_the_status_of_a_finding(home, monkeypatch, capsys):
+    from blackbox import cli
+
+    def fails(args):
+        raise RuntimeError("\x1b[2Jtext of a log")
+    monkeypatch.setattr(cli, "_select", fails)
+    assert cli.main(["scan", "--home", str(home), "--fail-on", "low"]) == 2
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err and "stopped by an error" in err and "\x1b" not in err
