@@ -933,15 +933,25 @@ _FILTERS = {"jq", "yq", "gojq", "jaq", "xq", "tomlq", "fx", "dasel", "grep", "eg
             "awk", "gawk", "mawk"}
 _CA_OPTIONS = ("--cacert", "--capath", "-cafile", "-capath", "--ca-certificate", "--cafile", "--ca-file", "--ca-bundle")
 _CA_VARIABLES = re.compile(r"^(?:SSL_CERT_FILE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|CURL_CA_BUNDLE|GIT_SSL_CAINFO)=")
+# A word given alone to yq or fx that is their program by its looks: code, with a bracket, a quote, a pipe or = in it,
+# or, where input is fed to them, a path to a field, which begins with a dot and names no folder.
+_LOOKS_CODE = re.compile(r"[\[\]()\"'|=]")
+_FIELD = re.compile(r"\.[^/\\]*$")
 
 
-def _not_files(prog: str, args: list[str], words: list[str]) -> set[str]:
+def _not_files(prog: str, args: list[str], words: list[str], fed: bool = False, comments: bool = False) -> set[str]:
     """The words of a simple command that are code or a certificate by where they stand, whatever they end in.
 
     `jq '.items[0].key'` and `grep 'cfg.key' src` name no key file: the first word given to a filter is its
     program. `node -p 'cfg.entries[0].key'` is code, whose strings are read on their own. And a .pem that is named as
     a certificate is one where only a certificate is taken: `openssl x509 -in cert.pem`, `curl --cacert ca.pem`.
     The same words anywhere else are files: `cat cert.pem`, `cat .server.key`, `curl -T ca-bundle.pem ...`.
+
+    An empty word keeps its place, so `words` hold the empty ones too: in `grep '' .env` the program is '' and .env
+    is a file. yq and fx take a file first: both read the file a word names when it exists. So a word given to them
+    alone, without the redirections, the comment (with `comments`) and the brackets after it, is a file: `yq .env`,
+    `yq secrets.yaml 2>&1`. It is their program when it is code (`fx 'x => x.key'`), or when input is `fed` to them,
+    piped or redirected, and it is a path to a field: `curl ... | yq .data.key`.
     """
     from .signs import named_certificate
     out: set[str] = set()
@@ -949,7 +959,24 @@ def _not_files(prog: str, args: list[str], words: list[str]) -> set[str]:
     if prog in _FILTERS and not any(a in ("-f", "-e", "--file", "--from-file", "--regexp", "--files", "--expression")
                                     or a.startswith(("--file=", "--from-file=", "--regexp=", "--expression="))
                                     for a in low):
-        out.update([a for a in args if not a.startswith("-")][:1])
+        given = [a for a in _program(words)[1] if not a.startswith("-")]
+        if prog in ("yq", "fx"):
+            own, skip = [], False
+            for w in given:
+                if skip:
+                    skip = False
+                elif re.fullmatch(r"\)*&?[<>]+[&|]?", w):       # a redirection and what it names: 2>&1, > out.yaml
+                    skip = True
+                    if own and own[-1].isdigit():
+                        own.pop()
+                elif comments and w[:1] == "#":
+                    break
+                elif w and w not in (")", "}"):
+                    own.append(w)
+            fed = fed or any(w in ("<", "<<", "<<<", "<>") for w in words)
+            if len(own) == 1 and not _LOOKS_CODE.search(own[0]) and not (fed and _FIELD.match(own[0])):
+                given = []                                      # alone, and a file
+        out.update(given[:1])
     if prog in _CODE_RUNNERS or re.fullmatch(r"(?:python|pypy)[0-9.]*", prog):
         out.update(args[i + 1] for i, a in enumerate(args[:-1])
                    if a in ("--eval", "--print") or re.fullmatch(r"-[a-zA-Z]*[ceprE]", a))
@@ -1015,7 +1042,8 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
 
     interpreter = fetched = False
     for seg, piped in parts:
-        seg = [w for w in (_MARK.sub("", w) for w in seg) if w]
+        whole = [_MARK.sub("", w) for w in seg]                 # with its empty words: grep '' .env
+        seg = [w for w in whole if w]
         while seg and seg[-1] in (")", "}"):
             seg.pop()                                           # ( env ), { env; }
         if not seg:
@@ -1032,7 +1060,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
             facts.pipe_to_shell = True
         fetched = fetched or prog in _FETCHERS
         facts.programs.append(prog)
-        code_words = _not_files(prog, args, seg)
+        code_words = _not_files(prog, args, whole, piped, not windows and shell in _POSIX_SHELLS)
         facts.tokens.extend(w for w in seg if w not in code_words)
         low = [a.lower() for a in args]
         plain = [a for a in args if not a.startswith("-")]
