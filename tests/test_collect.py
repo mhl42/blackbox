@@ -613,3 +613,19 @@ def test_names_that_one_system_takes_for_the_same_stay_apart(names):
     for name in made:
         name.encode("utf-8")                    # no half of a pair
         assert "\\" not in name, "a backslash is a folder to Windows"
+
+
+@pytest.mark.skipif(not POSIX, reason="needs links")
+@pytest.mark.parametrize("login", [".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json"])
+def test_a_link_to_an_agents_own_login_is_not_copied(home, tmp_path, capsys, login):
+    fx.write(home / login, '{"accessToken":"made-up-login"}')
+    folder = home / ".claude" / "projects" / "-code-shop"
+    fx.write(folder / "real.jsonl", '{"type":"user","sessionId":"real","message":{"content":"hi"}}\n')
+    os.symlink(home / login, folder / "s1.jsonl")
+    out = tmp_path / "evidence.zip"
+    assert main(["collect", "--since", "all", "--home", str(home), "-o", str(out)]) == 2
+    with zipfile.ZipFile(out) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert not any(b"made-up-login" in archive.read(name) for name in archive.namelist())
+    assert [e["resolves_to"] for e in manifest["skipped"]] == [f"~/{login}"]
+    assert [e["original"].rsplit("/", 1)[-1] for e in manifest["files"]] == ["real.jsonl"]

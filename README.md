@@ -64,7 +64,7 @@ The archive holds the raw log files in their original folder layout, and a `mani
 
 Logs are copied whatever their size. A chat database larger than 1 GB is listed in the manifest and not copied.
 
-A link in a log folder is followed only to a file in one of the agents' own folders. A link that points anywhere else, to a key in `~/.ssh` for one, is listed with where it points and not copied, and the run exits with status 2. A log that has a second name on the disk (a hard link) is copied and marked `hard_links` in the manifest. If the archive itself cannot be written, or the run is stopped (Ctrl-C, SIGTERM, SIGHUP), nothing is kept. In the manifest, `original` is the name of the file as it is on disk; `archive_path` is that name made safe to unpack on any system.
+A link in a log folder is followed only to a file in one of the agents' own folders. A link that points anywhere else, to a key in `~/.ssh` for one, is listed with where it points and not copied, and the run exits with status 2. So is a link to a file in those folders that is not a log by its name, such as an agent's own login file. A log that has a second name on the disk (a hard link) is copied and marked `hard_links` in the manifest. If the archive itself cannot be written, or the run is stopped (Ctrl-C, SIGTERM, SIGHUP), nothing is kept. In the manifest, `original` is the name of the file as it is on disk; `archive_path` is that name made safe to unpack on any system.
 
 To work on a copy, on this machine or another, unpack it and point blackbox at it:
 

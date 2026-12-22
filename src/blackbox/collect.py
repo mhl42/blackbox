@@ -31,6 +31,7 @@ _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNOR
 AGENT_FOLDERS = (".claude", ".codex", ".gemini", ".cursor", ".config/Cursor", "Library/Application Support/Cursor",
                  "AppData/Roaming/Cursor")
 _ESCAPED = "a link to a file outside the agent's folders"
+_NOT_A_LOG = "a link to a file that is not a log by its name"
 
 
 class ArchiveError(Exception):
@@ -127,6 +128,10 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
                     # under the name of a log, and whoever can write a log folder can write a link.
                     skipped.append({**entry, "resolves_to": show(real), "reason": _ESCAPED})
                     continue
+                if not _a_log(real):
+                    # The agents keep their logins beside their logs: ~/.claude/.credentials.json, ~/.codex/auth.json.
+                    skipped.append({**entry, "resolves_to": show(real), "reason": _NOT_A_LOG})
+                    continue
             status = path.stat()
             size = status.st_size
             if status.st_nlink > 1:
@@ -160,6 +165,13 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
             # A session that is still running appends to its log. The hash is of the bytes in the archive.
             entry["changed_while_copied"] = True
         entries.append(entry)
+
+
+def _a_log(real: Path) -> bool:
+    """True when a file has the name of something the readers read, so that a link to it leads to a log."""
+    name = real.name.lower()
+    return name.endswith((".jsonl", *_DATABASES, *(end + beside for end in _DATABASES for beside in ("-wal", "-shm")))) or (
+        name.endswith(".json") and (name.startswith("session-") or name == "projects.json"))
 
 
 class _TooLarge(Exception):

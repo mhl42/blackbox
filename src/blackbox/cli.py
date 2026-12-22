@@ -210,8 +210,8 @@ def main(argv: list[str] | None = None) -> int:
                   "manifest.json in the archive marks each.")
         escaped = sum(1 for entry in manifest["skipped"] if entry.get("resolves_to"))
         if escaped:
-            print(f"{escaped} {'is a link' if escaped == 1 else 'are links'} to a file outside the agent's folders, "
-                  "and what a link points to there is not copied.")
+            print(f"{escaped} {'is a link' if escaped == 1 else 'are links'} to a file outside the agent's folders or to "
+                  "one that is not a log, and what such a link points to is not copied.")
         changed = sum(1 for entry in manifest["files"] if entry.get("changed_while_copied"))
         if changed:
             print(f"{changed} changed while {'it was' if changed == 1 else 'they were'} copied, so a session was still "
