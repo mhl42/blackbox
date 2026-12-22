@@ -79,6 +79,9 @@ def collect(refs: list[SessionRef], home: Path, output: Path, folders: list[Path
                 "files": entries, "skipped": skipped,
             }
             archive.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+        # The archive is whole by now, and still this run's to take away: stopped while the hash is taken, it says
+        # that nothing was kept, as every run that is stopped does.
+        manifest["archive_sha256"] = _sha256(output)
     except BaseException:
         # Half an archive with no manifest is not evidence, and it would block the next run. Ctrl-C included.
         try:
@@ -88,7 +91,6 @@ def collect(refs: list[SessionRef], home: Path, output: Path, folders: list[Path
         except OSError:
             pass
         raise
-    manifest["archive_sha256"] = _sha256(output)
     return manifest
 
 

@@ -358,6 +358,25 @@ def test_ctrl_c_leaves_no_half_archive(home, tmp_path, capsys, monkeypatch):
     assert code == 0, "the next run is not blocked"
 
 
+def test_ctrl_c_while_the_archive_is_hashed_leaves_no_archive(home, tmp_path, capsys, monkeypatch):
+    """The archive is whole by then. It stayed on disk, blackbox said it was not kept, and the next run was refused."""
+    fx.claude_clean(home)
+    out = tmp_path / "e.zip"
+
+    def interrupted(path):
+        assert zipfile.is_zipfile(path), "the hash is taken of an archive that is finished"
+        raise KeyboardInterrupt
+    monkeypatch.setattr(collect_module, "_sha256", interrupted)
+    with pytest.raises(SystemExit) as stop:
+        main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
+    assert stop.value.code == 130 and not out.exists()
+    assert f"{out} was not kept" in capsys.readouterr().err
+    monkeypatch.undo()
+    code, _, text = collected(capsys, home, out)
+    assert code == 0, "the next run is not blocked"
+    assert hashlib.sha256(out.read_bytes()).hexdigest() in text, "and the hash it prints is that of the file"
+
+
 @pytest.mark.skipif(not POSIX, reason="Windows does not let a file that is open be replaced")
 def test_a_failed_run_takes_away_its_own_file_and_nothing_else(home, tmp_path, capsys, monkeypatch):
     """If something else takes the path while the archive is written, it is not this run's to remove."""
@@ -446,6 +465,42 @@ def test_a_run_that_is_told_to_end_leaves_no_half_archive(home, tmp_path, name):
         time.sleep(0.3)
         if run.poll() is not None:
             pytest.skip("the archive was written before the signal could be sent")
+        run.send_signal(getattr(signal, name))
+        out, err = run.communicate(timeout=60)
+    finally:
+        if run.poll() is None:
+            run.kill()
+    assert run.returncode == 128 + getattr(signal, name), (run.returncode, err)
+    assert not archive.exists() and b"was not kept" in err and b"Traceback" not in err
+
+
+@pytest.mark.skipif(not POSIX, reason="Windows ends a process without telling it")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_run_that_is_told_to_end_while_the_archive_is_hashed_leaves_no_archive(home, tmp_path, name):
+    """The same, in the last moment of a run: the archive is written, and its hash is being taken."""
+    import signal
+    import time
+    fx.claude_clean(home)
+    archive, reached = tmp_path / "evidence.zip", tmp_path / "reached"
+    # The hash of a small archive is taken faster than a signal can be aimed at it. So the run says when it has
+    # come to the hash, and waits there to be stopped.
+    code = ("import sys, time\n"
+            "from pathlib import Path\n"
+            "from blackbox import collect\n"
+            "from blackbox.cli import main\n"
+            "def waits(path):\n"
+            "    Path(sys.argv[1]).touch()\n"
+            "    time.sleep(120)\n"
+            "collect._sha256 = waits\n"
+            "sys.exit(main(sys.argv[2:]))\n")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parents[1] / "src"), PYTHONIOENCODING="utf-8")
+    run = subprocess.Popen([sys.executable, "-c", code, str(reached), "collect", "--since", "all", "--home", str(home),
+                            "-o", str(archive)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        waited = time.monotonic()
+        while not reached.exists() and run.poll() is None and time.monotonic() - waited < 60:
+            time.sleep(0.01)
+        assert reached.exists() and zipfile.is_zipfile(archive), "the archive was whole when its hash was asked for"
         run.send_signal(getattr(signal, name))
         out, err = run.communicate(timeout=60)
     finally:
