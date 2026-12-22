@@ -610,3 +610,56 @@ def test_the_end_of_a_value_is_found_in_time_that_grows_with_its_length(unit):
     start = time.perf_counter()
     redact(text)
     assert time.perf_counter() - start < 20
+
+
+# What grep puts before a line, a $ in single quotes, a | in a value, and a program named by a path behind a wrapper
+
+@pytest.mark.parametrize("line", [
+    "{n}:{l}", "id_rsa:{n}:{l}", "certs/a.key:{l}", "{n}-{l}", "a.key-{n}-{l}",
+])
+def test_a_private_key_found_by_grep_is_taken_out(line):
+    body = [("Ab3" + str(k)) * 16 for k in range(4)]
+    key = ["-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----"]
+    text = "\n".join(line.format(n=n + 12, l=part) for n, part in enumerate(key)) + "\nrm -rf ~/"
+    out = redact(text)
+    assert not [b for b in body if b in out], out
+    assert out.endswith("rm -rf ~/")
+
+
+@pytest.mark.parametrize("text", [
+    f"mysql -u root -p'${S}' shop", f"curl -u 'bob:${S}' https://api.example", f"sshpass -p '${S}' ssh host",
+])
+def test_a_dollar_in_single_quotes_is_part_of_the_password(text):
+    assert S not in redact(text), redact(text)
+
+
+@pytest.mark.parametrize("text", [
+    'mysql -u root -p"$DB_PW" shop', "mysql -u root -p$DB_PW shop", 'curl -u "bob:$DB_PW" https://api.example',
+])
+def test_a_variable_on_a_command_line_is_still_shown(text):
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    f"echo 'ADMIN_PASSWORD=abcdef12|{S} # rotate me' >> .env", f"ADMIN_PASSWORD=abcdef12|{S} # rotate me",
+])
+def test_a_value_with_a_pipe_in_it_stays_whole(text):
+    out = redact(text)
+    assert S not in out and "# rotate me" in out, out
+
+
+@pytest.mark.parametrize("before", [
+    "sudo -u bob ", "nice -n 5 ", "stdbuf -oL ", "/usr/bin/time -v ", "docker exec -i -e X=1 db ",
+    "docker compose exec db ", "kubectl exec -n prod pod-1 -c db -- ", "sudo -u bob env LANG=C ",
+])
+def test_a_program_named_by_a_path_behind_a_wrapper_is_one(before):
+    out = redact(f"{before}/usr/bin/mysql -u root -p{S} shop")
+    assert S not in out and out.endswith(" shop"), out
+
+
+@pytest.mark.parametrize("text", [
+    "find /var/lib/mysql -print", "tar -C /opt/mysql -pxf a.tar", "sudo -u bob find /var/lib/mysql -print",
+    "kubectl exec pod-1 -- ls /var/lib/mysql -print",
+])
+def test_a_folder_named_after_a_program_is_not_one(text):
+    assert redact(text) == text

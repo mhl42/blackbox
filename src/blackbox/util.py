@@ -14,7 +14,9 @@ from pathlib import Path
 _KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _KEY_GAP = re.compile(r"(?:\s|\\+[rnt]|[\"',])*")
-_KEY_MARK = re.compile(r"(?:[>#*|]|\d{1,6})[ \t]+|[+-](?=-----END )|-(?=[A-Za-z0-9+/])")
+# grep writes a file name, a line number or both before each line it finds: key.pem:13:MIIE..., 13-MIIE...
+_KEY_MARK = re.compile(r"(?:[>#*|]|\d{1,6})[ \t]+|(?:[^\s:\"']{1,200}[:-])?\d{1,6}[:-]|[^\s:\"']{1,200}:(?=[A-Za-z0-9+/-])|"
+                       r"[+-](?=-----END )|-(?=[A-Za-z0-9+/])")
 # The two header lines of an encrypted key. No other header is taken: a line of free text could hold a command.
 _KEY_HEADER = re.compile(r"Proc-Type: \d,[A-Z-]+|DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]+")
 # A full line of a key: 32 characters or more of base64, not all in lower case (a path such as src/auth/providers
@@ -283,9 +285,14 @@ def _command(names: str) -> str:
 # timeout or ssh, is taken whole (*+, ++): split at each brace in it, as a new word may begin after a brace, a value
 # of a={a={a={... was read in 2 ** n ways.
 _PART = r"[^\s;|&(\"'`]"
+# The options of such a word may take a value in a word of its own, which holds no slash: `sudo -u bob`, `nice -n 5`.
+_OPTIONS = r"(?:[ \t]+-" + _PART + r"*+(?:[ \t]+(?![-/])[^\s;|&(\"'`/]++(?=[ \t]|$))?)*"
 _RUN_UP = (r"(?:[ \t]*(?<![^\s;|&(`{])(?:[A-Za-z_]\w*=" + _PART + r"*+"
-           r"|(?:doas|env|time|nohup|nice|exec|command|xargs|then|do|else|elif|if|while|until)(?!" + _PART + r")"
-           r"|(?:timeout|ssh|(?:docker|podman|nerdctl)[ \t]+exec)(?:[ \t]+-[\w=-]+)*[ \t]+(?!-)" + _PART + r"++))*$")
+           r"|(?:then|do|else|elif|if|while|until)(?!" + _PART + r")"
+           r"|(?:/[\w./-]*/)?(?:sudo|doas|env|time|nohup|nice|ionice|setsid|stdbuf|exec|command|xargs)(?!" + _PART + r")" + _OPTIONS +
+           r"|(?:/[\w./-]*/)?(?:timeout|ssh|(?:docker|podman|nerdctl)(?:[ \t]+compose)?[ \t]+exec|docker-compose[ \t]+exec)"
+           + _OPTIONS + r"[ \t]+(?!-)" + _PART + r"++"
+           r"|(?:kubectl|oc)[ \t]+(?:(?!--[ \t])" + _PART + r"++[ \t]+)*+--(?=[ \t]|$)))*$")
 # Each way in starts with a character of its own, so that a search skips from one such character to the next. The
 # start of the text is tried apart: as one more way in, it made the search try every character.
 _BEFORE_A_PROGRAM = re.compile(r"(?:;|\||&|\(|`|\{|\n|sudo(?<![\w-]sudo))" + _RUN_UP)
@@ -477,7 +484,7 @@ def _hidden(text: str) -> list[tuple[int, int, str]]:
             a, b = m.span("v") if hidden else m.span()
             if hidden:
                 b = _bare_end(text, a, b)
-            if not _points_elsewhere(text, a, b):
+            if not _points_elsewhere(text, a, b) or "command" in rx.groupindex and _in_single_quotes(text, a, b):
                 spans.append((a, b, label))
     if _held(low, _KEYED_NEEDS):
         for start, mid, end in _KEYED.finditer(text):
@@ -518,8 +525,10 @@ def redact_start(text: str, width: int, lead: str = "") -> str:
 _KNOWN_COMMAND = (r"(?:sudo|doas|env|exec|eval|source|sh|bash|zsh|dash|ksh|fish|cmd|pwsh|powershell|iex|python[\d.]*|perl|ruby|"
                   r"node|php|curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|rm|dd|tee|cat|base64|xxd|openssl|"
                   r"nslookup|dig|printenv|crontab|at|nohup)(?:\.exe)?")
-_NEW_COMMAND = re.compile(r"[;&|]{1,2}(?:\$\(|`|[({]|(?:\.{0,2}|~)/[\w.+/-]|(?i:" + _KNOWN_COMMAND + r")(?![\w.+=:@/-])|"
-                          r"[A-Za-z_][\w.+-]+(?:[ \t]+\S|[;&|]{1,2}[A-Za-z_./~$`(][\w./-]))")
+# After a single | a word that is no known program is taken for more of the value: `PASSWORD=abc|def # rotate me` is a
+# password with a | in it, which version 0.1.0 hid.
+_NEW_COMMAND = re.compile(r"[;&|]{1,2}(?:\$\(|`|[({]|(?:\.{0,2}|~)/[\w.+/-]|(?i:" + _KNOWN_COMMAND + r")(?![\w.+=:@/-]))|"
+                          r"(?!\|[^|&])[;&|]{1,2}(?:[A-Za-z_][\w.+-]+(?:[ \t]+\S|[;&|]{1,2}[A-Za-z_./~$`(][\w./-]))")
 _BARE_STOPS = re.compile(r"""[;&|"'\\]""")
 
 
@@ -549,6 +558,16 @@ def _bare_end(text: str, start: int, end: int) -> int:
             at = close + 1
         elif at - 1 > start and _NEW_COMMAND.match(text, at - 1):
             return at - 1
+
+
+def _in_single_quotes(text: str, a: int, b: int) -> bool:
+    """True when the word of a command line that holds a..b opens with a single quote, or has one right before the
+    value: mysql -p'$ecret', curl -u 'bob:$ecret'. A shell fills in nothing there, so a $ is part of the password."""
+    start = a
+    while start and not text[start - 1].isspace() and a - start < 200:
+        start -= 1
+    quote = re.search("[\"']", text[start:b])
+    return bool(quote) and quote.group() == "'" and "$" in text[a:b] and "<redacted" not in text[a:b]
 
 
 def _points_elsewhere(text: str, a: int, b: int) -> bool:
@@ -738,6 +757,7 @@ _SEP = r"[\\/]+"
 _NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&…]|\.(?![\w-]))"
 # Not the host of a URL: https://collect.example is not a folder named collect.example, file:///home/dev is one.
 _NOT_A_HOST = r"(?!(?<=:)[\\/]{2}(?![\\/]))"
+_WRITTEN_OUT = r"(?<=\\[nrt])"
 
 
 def _home_pattern(home: str) -> re.Pattern | None:
@@ -750,8 +770,8 @@ def _home_pattern(home: str) -> re.Pattern | None:
     drive = re.fullmatch(r"([A-Za-z]):", parts[0]) if parts else None
     if drive and len(parts) > 1:
         letter = drive.group(1)
-        # C:\Users\dev at the start of a word, and glued to a flag: -IC:\Users\dev\include
-        head = rf"(?:(?:(?<![A-Za-z0-9])|(?<=(?<![\w-])-[A-Za-z])){letter}:{_SEP}|(?<![\w.~\\/-])/(?:mnt/)?{letter}/+)"
+        # C:\Users\dev at the start of a word, glued to a flag (-IC:\Users\dev\include), and after a \n written out
+        head = rf"(?:(?:(?<![A-Za-z0-9])|(?<=(?<![\w-])-[A-Za-z])|{_WRITTEN_OUT}){letter}:{_SEP}|(?:(?<![\w.~\\/-])|{_WRITTEN_OUT})/(?:mnt/)?{letter}/+)"
         return re.compile(head + _SEP.join(map(re.escape, parts[1:])) + _NAME_END, re.IGNORECASE)
     if drive or not parts:
         return None  # a bare drive or the root is not a home worth hiding
