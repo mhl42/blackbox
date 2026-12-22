@@ -77,7 +77,9 @@ class _Shortener:
     bounded: at most MAX_LINE bytes are kept, and a line that still does not fit is given up.
     """
 
-    _BODY = re.compile(rb'(?:[^"\\]+|\\.)*', re.DOTALL)      # the inside of a JSON text, up to its closing quote
+    # The inside of a JSON text, up to its closing quote. Possessive, so that nothing is kept to go back to: a text of
+    # 32 million escapes took 3.7 GB.
+    _BODY = re.compile(rb'(?:[^"\\]++|\\.)*+', re.DOTALL)
     _HALF_ESCAPE = re.compile(rb"u[0-9a-fA-F]{0,3}\Z")
 
     def __init__(self) -> None:

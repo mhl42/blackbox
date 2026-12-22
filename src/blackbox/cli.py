@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from .analyse import analyse
 from .collect import AGENT_FOLDERS, ArchiveError, collect, logged_home
 from .model import Session, SessionRef, Severity
 from .report import Clock, not_read, render_list, render_markdown, render_text, render_timeline, to_dict
-from .util import PathDisplay, is_under, parse_since
+from .util import PathDisplay, is_under, parse_since, redact, visible
 
 
 def _filters(p: argparse.ArgumentParser, sessions: str = "*") -> None:
@@ -92,7 +93,7 @@ def _select(args) -> tuple[list[SessionRef], Path, str, float, list[str]]:
                 raise _stop(str(exc))
             cutoff = since.timestamp()
             refs = [r for r in found if r.mtime >= cutoff]
-            scope = f"since {since.astimezone(timezone.utc if args.utc else None).strftime('%Y-%m-%d %H:%M')}"
+            scope = f"since {Clock(args.utc).day(since)}"
     return refs, home, scope, cutoff, problems
 
 
@@ -146,7 +147,26 @@ def _safe_streams() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run a command. An error nobody foresaw ends with status 2, as anything that could not be read does: Python's own
+    status for it is 1, which says that --fail-on found something."""
     _safe_streams()
+    try:
+        return _run(argv)
+    except BrokenPipeError:         # `blackbox list | head`: the reader has gone, and nothing more can be written
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        return 2
+    except Exception:
+        # The text of an error can hold text from a log.
+        for line in traceback.format_exc().splitlines():
+            print(visible(redact(line)), file=sys.stderr)
+        print("blackbox: stopped by an error of its own. Nothing can be said about these logs.", file=sys.stderr)
+        return 2
+
+
+def _run(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(
         prog="blackbox",
         description="Read the session logs of AI coding agents: what the agent ran, read and sent, and whether "
@@ -210,8 +230,8 @@ def main(argv: list[str] | None = None) -> int:
                   "manifest.json in the archive marks each.")
         escaped = sum(1 for entry in manifest["skipped"] if entry.get("resolves_to"))
         if escaped:
-            print(f"{escaped} {'is a link' if escaped == 1 else 'are links'} to a file outside the agent's folders, "
-                  "and what a link points to there is not copied.")
+            print(f"{escaped} {'is a link' if escaped == 1 else 'are links'} to a file outside the agent's folders or to "
+                  "one that is not a log, and what such a link points to is not copied.")
         changed = sum(1 for entry in manifest["files"] if entry.get("changed_while_copied"))
         if changed:
             print(f"{changed} changed while {'it was' if changed == 1 else 'they were'} copied, so a session was still "

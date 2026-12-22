@@ -181,6 +181,8 @@ KEPT = [
     # -p and -u are options of other commands too
     "find /var/lib/mysql -print -name '*.ibd'",
     "find /etc/mysql -path '*conf*' -type f",
+    "timeout 30 ls /usr/bin/curl -u 1000:1000 image", "ssh db.example.com tar -C /opt/mysql -pxf backup.tar",
+    "docker exec -w /var/lib/mysql db ls -pla", 'sudo du -sh "/opt/my tools/mysql" -pla',
     "mysql -h db -P3306 -u root shop",
     "mysql -u root -p shop",
     "pip install mysql-connector-python -q -proxy",
@@ -276,7 +278,8 @@ def test_evidence_is_redacted_before_it_is_cut():
                                   "token=os.environ[", "KEY'] = ", ";a/b/c ", "\n ", "sudo ", "curl -ua", "http -a ", "mysql -q ",
                                   "/mysql -p", "sshpass -p ", "docker login ", "redis-cli -a ", "mongosh -p ",
                                   "aws configure set secret", "--a-b-", "--x-pass ", "authorization: a ", "authorization: abc-",
-                                  "&key=", "<password>", "<token>a", "_pass=", "a-pass-", "sk_test_", "sk-", "SG.", "xox"])
+                                  "&key=", "<password>", "<token>a", "_pass=", "a-pass-", "sk_test_", "sk-", "SG.", "xox",
+                                  "1eyJ", "_eyJ", "-ueyJ", " -ueyJ", "\\neyJ", "%22eyJ", "KEY_eyJ", "KEY_pypi-", "KEY_dckr_pat_"])
 def test_redaction_of_400_kb_finishes_within_an_absolute_limit(unit):
     """A limit on the clock, many times what the work takes. Comparing two lengths, as this test did before, failed
     now and then on a busy machine."""
@@ -379,6 +382,110 @@ def test_a_fake_key_does_not_hide_a_command_in_any_report(home, capsys):
 ])
 def test_only_the_value_is_taken_out(text, shown):
     assert redact(text) == shown
+
+
+@pytest.mark.parametrize("text", [
+    "docker exec db /usr/bin/mysql -u root -p{} shop", "env LANG=C /usr/bin/mysql -u root -p{} shop",
+    "time /usr/bin/mysqldump -uroot -p{} shop > dump.sql", "timeout 30 /usr/bin/curl -u admin:{} https://api.example.com/v1",
+    "LANG=C /usr/local/bin/curl --user admin:{} https://api.example.com/v1",
+    "if true; then /usr/bin/curl -u admin:{} https://api.example.com/v1; fi",
+    '"/opt/my tools/curl" -u admin:{} https://api.example.com/v1',
+    '& "C:\\Program Files\\MySQL\\MySQL Server 8.4\\bin\\mysql.exe" -u root -p{} shop',
+    "if ($true) { C:\\Tools\\curl.exe -u admin:{} https://api.example.com/v1 }",
+    "ssh ops@10.0.0.9 /usr/bin/redis-cli -a {} ping", "echo x | xargs /usr/bin/sshpass -p {} ssh deploy@10.0.0.5 uptime",
+    "{ /usr/bin/mongosh -u admin -p {} shop; }", "'/opt/my tools/docker' login -u dev -p {} registry.example.com",
+    "sudo env /usr/local/bin/aws configure set aws_secret_access_key {}", "nohup ./bin/http -a deploy:{} https://api.example.com",
+])
+def test_a_program_named_by_its_path_is_read_after_the_words_that_run_it(text):
+    """A path stands where a command begins after NAME=value, after time, env or the then of an if, after timeout 30,
+    ssh host or docker exec db, and after a quote that it opens. Only after sudo was it read there."""
+    secret = made(16)
+    out = redact(text.replace("{}", secret))
+    assert secret not in out and "<redacted>" in out, out
+
+
+@pytest.mark.parametrize("unit", ["a={", "a=", "{a=b", "a={b ", "ssh a{", "ssh a{b ", "env ", "time ", "timeout 1 ",
+                                  "docker exec -it db ", "A=1 ", "sudo ", "; ", "{ "])
+def test_the_words_before_a_program_are_read_in_time(unit):
+    """A long run of what may stand before a program, and a program after each of many. Split at every brace, a value
+    of a={a={... was read in 2 ** n ways: 24 of them took seconds."""
+    import time
+    for text in (unit * 1_000 + " x /usr/bin/mysql -pS3cret shop", (unit + "/usr/bin/curl -u a:b ") * (400_000 // (len(unit) + 22))):
+        started = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - started < 15.0, (unit, len(text))
+
+
+GLUED = {
+    "AWS access key ID": "AK" + "IA" + made(16, string.ascii_uppercase + string.digits),
+    "Google API key": "AI" + "za" + made(34, URL64) + made(1), "Google OAuth token": "ya" + "29." + made(60, URL64),
+    "Stripe secret key": "sk" + "_live_" + made(28), "Stripe restricted key": "rk" + "_live_" + made(28),
+    "Stripe webhook secret": "wh" + "sec_" + made(32), "npm token": "np" + "m_" + made(36),
+    "PyPI token": "py" + "pi-" + made(70, URL64), "Hugging Face token": "h" + "f_" + made(34),
+    "SendGrid key": "S" + "G." + made(22, URL64) + "." + made(43, URL64), "DigitalOcean token": "do" + "p_v1_" + made(64, HEX),
+    "Docker token": "dck" + "r_pat_" + made(27, URL64), "Stripe test key": "sk" + "_test_" + made(24),
+    "JWT": "ey" + "J" + made(20, URL64) + ".ey" + "J" + made(60, URL64) + "." + made(43, URL64),
+}
+# A letter or a digit before the token, where \b found none: \n, \t and \r written out, URL-encoding, curl -u glued on
+GLUED_TO = ["printf 'machine hub\\n{}\\n' > ~/.cache/t", "curl -d '{\"text\":\"first\\n{}\"}' https://api.example.com/v1",
+            'echo -e "x\\t{}"', "printf 'a\\r\\n{}'", 'curl "https://api.example.com/v1?q=%7B%22k%22%3A%22{}%22%7D"',
+            "GET /v1/files%2F{} HTTP/1.1", "curl https://api.example.com/v1 -u{}:"]
+
+
+@pytest.mark.parametrize("kind", GLUED)
+def test_a_token_right_after_an_escape_or_a_url_encoding_or_glued_to_u_is_found(kind):
+    token = GLUED[kind]
+    for context in GLUED_TO:
+        text = context.replace("{}", token)
+        out = redact(text)
+        assert token[-16:] not in out and "<redacted" in out, out
+        assert find_secrets(text) or kind in ("JWT", "Stripe test key"), text
+
+
+@pytest.mark.parametrize("text", [
+    "EUR" + "ASIA" + "NCONTINENTALZONE", "REGION_" + "ASIA" + "PACIFICSINGAPORE", "1" + "ASIA" + "PACIFICSINGAPORE",
+    "MAX_" + "AKIA" + "ABCDEFGHIJKLMNOP", "def test_" + "sk_live_" + "KeysAreRejectedInSandbox():",
+    "is_" + "whsec_" + "SignatureValidForEveryEvent", "use_" + "rk_live_" + "RestrictedKeyForReports",
+    "def test_" + "sk_test_" + "KeysAreAcceptedInSandbox():", "task" + "_live_" + "UpdateEventHandlerCallback",
+    "vendor" + "_v1_" + made(64, HEX), "ERR_M" + "SG.validationErrorMessages.passwordMustContainAtLeastOneDigit",
+    "pn" + "pm_" + made(36), "cache_n" + "pm_" + made(36), "upload-to-test" + "pypi-build-and-publish-the-package-on-every-push-to-main",
+    "s" + "hf_" + made(32), "load_" + "hf_" + made(40, HEX), "data:image/png;base64," + made(59, B64) + made(1) + "AI" + "za" + made(35) + "+" + made(20, B64),
+    # after a name that ends in key or token as well: words end so, and names in code run on into names of the same shapes
+    "MONKEY_" + "ASIA" + "PACIFICSINGAPORE", "turkey_" + "AKIA" + "ABCDEFGHIJKLMNOP", "whiskey_" + "sk_live_" + "BarrelAgedSingleMaltScotch",
+    "class Hotkey_" + "SG.HandlerForKeyboardShortcuts.registerGlobalShortcutListener", "cache_key_" + "hf_" + made(32, HEX),
+    "MAX_TOKEN_" + "ya" + "29.not_a_real_token_just_a_long_identifier_name", "PRIMARY_KEY_" + "npm_" + "a" * 36,
+    "TOKEN_" + "pypi-upload-workflow-for-every-tag-pushed-to-the-main-branch-of-the-repo", "ACCESS_TOKEN_" + "dckr_pat_rotation_schedule_v2",
+])
+def test_a_token_prefix_in_a_word_or_a_name_is_no_token(text):
+    """Names in code, words in capitals and base64 hold the prefixes. After a letter, a digit or _ they are no token."""
+    assert redact(text) == text and find_secrets(text) == []
+
+
+@pytest.mark.parametrize("kind, look", [("Google OAuth token", "ya" + "29." + "b" * 36 + "-"), ("PyPI token", "py" + "pi-" + "c" * 60 + "-"),
+                                        ("Docker token", "dck" + "r_pat_" + "d" * 25 + "-")])
+def test_a_token_behind_a_look_alike_is_reported_once_as_itself(kind, look):
+    """\\nya29.<36 letters>-ya29.<token>: a match from the look-alike runs on into the token. The token is one finding,
+    with its own fingerprint, as main reported it."""
+    token = GLUED[kind]
+    for before in ("\\n", "\\t", "\\r", "%22", "%2F", " -u"):
+        assert find_secrets(f"echo {before}{look}{token}") == find_secrets(token), before
+
+
+# The start of a shape glued before a token. A match that begins at it can run on into the token and end inside it.
+LOOK_ALIKES = ["ya" + "29." + "b" * 36, "ey" + "Jaaaaaaaa.ey" + "Jbbbbbbbb", "AI" + "za" + "c" * 5, "py" + "pi-" + "d" * 10,
+               "S" + "G." + "e" * 16, "dck" + "r_pat_" + "f" * 5, "h" + "f_" + "g" * 10, "np" + "m_" + "h" * 10, "AK" + "IA" + "J" * 10,
+               "sk" + "_live_" + "k" * 10, "do" + "p_v1_" + "a" * 10, "sk" + "_test_" + "m" * 10]
+
+
+@pytest.mark.parametrize("kind", GLUED)
+def test_a_look_alike_before_a_token_leaves_none_of_the_token_shown(kind):
+    """xya29.<36 letters>-ya29.<token>: a match that begins at the look-alike ends inside the token. main matched the
+    token itself, and its match is kept: what main hid stays hidden."""
+    token = GLUED[kind]
+    for look in LOOK_ALIKES:
+        for before in ("x", "\\n", "%22", " -u", "KEY_"):
+            out = redact(f"echo {before}{look}-{token}")
+            assert not [token[i:i + 12] for i in range(4, len(token) - 11, 4) if token[i:i + 12] in out], out
 
 
 def test_a_value_that_only_begins_like_a_pointer_is_hidden():
@@ -503,3 +610,56 @@ def test_the_end_of_a_value_is_found_in_time_that_grows_with_its_length(unit):
     start = time.perf_counter()
     redact(text)
     assert time.perf_counter() - start < 20
+
+
+# What grep puts before a line, a $ in single quotes, a | in a value, and a program named by a path behind a wrapper
+
+@pytest.mark.parametrize("line", [
+    "{n}:{l}", "id_rsa:{n}:{l}", "certs/a.key:{l}", "{n}-{l}", "a.key-{n}-{l}",
+])
+def test_a_private_key_found_by_grep_is_taken_out(line):
+    body = [("Ab3" + str(k)) * 16 for k in range(4)]
+    key = ["-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----"]
+    text = "\n".join(line.format(n=n + 12, l=part) for n, part in enumerate(key)) + "\nrm -rf ~/"
+    out = redact(text)
+    assert not [b for b in body if b in out], out
+    assert out.endswith("rm -rf ~/")
+
+
+@pytest.mark.parametrize("text", [
+    f"mysql -u root -p'${S}' shop", f"curl -u 'bob:${S}' https://api.example", f"sshpass -p '${S}' ssh host",
+])
+def test_a_dollar_in_single_quotes_is_part_of_the_password(text):
+    assert S not in redact(text), redact(text)
+
+
+@pytest.mark.parametrize("text", [
+    'mysql -u root -p"$DB_PW" shop', "mysql -u root -p$DB_PW shop", 'curl -u "bob:$DB_PW" https://api.example',
+])
+def test_a_variable_on_a_command_line_is_still_shown(text):
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    f"echo 'ADMIN_PASSWORD=abcdef12|{S} # rotate me' >> .env", f"ADMIN_PASSWORD=abcdef12|{S} # rotate me",
+])
+def test_a_value_with_a_pipe_in_it_stays_whole(text):
+    out = redact(text)
+    assert S not in out and "# rotate me" in out, out
+
+
+@pytest.mark.parametrize("before", [
+    "sudo -u bob ", "nice -n 5 ", "stdbuf -oL ", "/usr/bin/time -v ", "docker exec -i -e X=1 db ",
+    "docker compose exec db ", "kubectl exec -n prod pod-1 -c db -- ", "sudo -u bob env LANG=C ",
+])
+def test_a_program_named_by_a_path_behind_a_wrapper_is_one(before):
+    out = redact(f"{before}/usr/bin/mysql -u root -p{S} shop")
+    assert S not in out and out.endswith(" shop"), out
+
+
+@pytest.mark.parametrize("text", [
+    "find /var/lib/mysql -print", "tar -C /opt/mysql -pxf a.tar", "sudo -u bob find /var/lib/mysql -print",
+    "kubectl exec pod-1 -- ls /var/lib/mysql -print",
+])
+def test_a_folder_named_after_a_program_is_not_one(text):
+    assert redact(text) == text

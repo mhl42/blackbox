@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 from ..model import PROMPT, REPLY, WRITE, Event, Session, SessionRef
-from ..util import parse_ts
+from ..util import parse_ts, redact_start
 from .claude_code import _mtime
 from .common import MAX_WHOLE, as_text, iter_jsonl, kept, make_event, open_log, read_problem, tolerant
 
@@ -68,8 +68,9 @@ def parse(ref: SessionRef) -> Session:
     if isinstance(meta.get("sessionId"), str) and meta["sessionId"].startswith(ref.id):
         session.id = meta["sessionId"]      # the full ID. The file name holds only its first characters
     elif isinstance(meta.get("sessionId"), str) and meta["sessionId"]:
-        session.notes.append("The log gives another session ID than its file name does. The one in the file name is "
-                             f"used. Inside: {meta['sessionId'][:120]}")
+        # 120 characters of the ID, redacted before they are cut, or a token cut short is not found
+        session.notes.append(redact_start(meta["sessionId"], 120, "The log gives another session ID than its file name "
+                                          "does. The one in the file name is used. Inside: "))
     session.cwd = _project_path(ref, str(meta.get("projectHash") or ""))
     for msg in messages:
         if not isinstance(msg, dict):

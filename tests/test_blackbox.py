@@ -91,7 +91,7 @@ def test_default_output_is_short(home, capsys):
     fx.claude_clean(home)
     out = run(capsys, "scan", "--home", str(home), "--since", "all", "--utc")
     lines = out.strip().splitlines()
-    assert lines[0].startswith("blackbox 0.2.0: 2 sessions in total · 1 critical")
+    assert lines[0].startswith("blackbox 0.3.0: 2 sessions in total · 1 critical")
     assert "Claude Code  3f2a91c0  2026-12-08 14:01" in out
     assert "1 MCP call (github)" in out
     assert len(lines) <= 12

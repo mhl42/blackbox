@@ -14,7 +14,9 @@ from pathlib import Path
 _KEY_BEGIN = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _KEY_END = re.compile(r"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 _KEY_GAP = re.compile(r"(?:\s|\\+[rnt]|[\"',])*")
-_KEY_MARK = re.compile(r"(?:[>#*|]|\d{1,6})[ \t]+|[+-](?=-----END )|-(?=[A-Za-z0-9+/])")
+# grep writes a file name, a line number or both before each line it finds: key.pem:13:MIIE..., 13-MIIE...
+_KEY_MARK = re.compile(r"(?:[>#*|]|\d{1,6})[ \t]+|(?:[^\s:\"']{1,200}[:-])?\d{1,6}[:-]|[^\s:\"']{1,200}:(?=[A-Za-z0-9+/-])|"
+                       r"[+-](?=-----END )|-(?=[A-Za-z0-9+/])")
 # The two header lines of an encrypted key. No other header is taken: a line of free text could hold a command.
 _KEY_HEADER = re.compile(r"Proc-Type: \d,[A-Z-]+|DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]+")
 # A full line of a key: 32 characters or more of base64, not all in lower case (a path such as src/auth/providers
@@ -123,6 +125,24 @@ SECRET_SHAPES: list[tuple[str, re.Pattern | _PrivateKeys]] = [
     ("Docker access token", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{20,}")),
     ("private key", _PrivateKeys()),
 ]
+# Where else a shape that begins with \b begins. \b puts it at the start of a word, so a token written after \n or \t
+# in a command ('machine hub\nhf_...'), after %22 in a URL or glued to curl's -u (-usk_live_...:) was shown. Each such
+# shape has a twin that begins right after one of these. Not after any other letter, digit or _: names in code hold
+# the same prefixes and run on into names of the same shapes (REGION_ and ASIA with 16 capitals, pnpm_ and 36 letters,
+# test_sk_live_ and a test name of 24 letters, cache_key_hf_ and 32 hex digits,
+# MAX_TOKEN_ and ya29. with a long identifier). The shape with \b stays as it was: a twin that begins
+# at a look-alike glued before a token (\nya29.<36 letters>-ya29.<token>) can run on into the token and end inside it,
+# and the shape still finds the token.
+_GLUED = (r"\\[nrt]", "%[0-9A-Fa-f]{2}", r"\s-u")
+
+
+def _after(start: str = "") -> str:
+    """Holds where one of _GLUED stands right before this place, or before `start` when the start is matched first."""
+    return "(?:" + "|".join(f"(?<={b}{start})" for b in _GLUED) + ")"
+
+
+SECRET_SHAPES += [(kind, re.compile(_after() + rx.pattern.removeprefix(r"\b")))
+                  for kind, rx in list(SECRET_SHAPES) if isinstance(rx, re.Pattern) and rx.pattern.startswith(r"\b")]
 # Where a match of each pattern can begin: at one of these, as written, or so many characters before it. A text
 # is searched for them and the pattern is tried only there, which costs next to nothing on a text without them.
 # tests/test_redaction.py holds this to what the patterns find on their own.
@@ -253,32 +273,66 @@ _NAMES = (r"password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|p
 
 def _command(names: str) -> str:
     """Starts the pattern of a command line. The name comes first so that a text without it costs next to nothing;
-    _is_command_word() then says whether the name found is the command's own word."""
-    return rf"(?P<command>(?i:{names})(?:\.exe)?)(?=\s)"
+    _is_command_word() then says whether the name found is the command's own word. The quote that closes a path
+    may follow the name: "/opt/my tools/curl" -u deploy:..."""
+    return rf"(?P<command>(?i:{names})(?:\.exe)?)[\"']?(?=\s)"
 
 
-def _is_command_word(text: str, at: int) -> bool:
+# What stands before a program where a command begins: the start of the text, an operator, an opening brace or
+# sudo. Then NAME=value, a word that runs the command after it (`time`, `env`, the `then` of an `if`), and a word that
+# runs a command after one more word: `timeout 30`, `ssh host`, `docker exec -it db`. A path after any other word is
+# that word's argument, as in `find /var/lib/mysql -print` and `tar -C /opt/mysql -p`. A value, and the word after
+# timeout or ssh, is taken whole (*+, ++): split at each brace in it, as a new word may begin after a brace, a value
+# of a={a={a={... was read in 2 ** n ways.
+_PART = r"[^\s;|&(\"'`]"
+# The options of such a word may take a value in a word of its own, which holds no slash: `sudo -u bob`, `nice -n 5`.
+_OPTIONS = r"(?:[ \t]+-" + _PART + r"*+(?:[ \t]+(?![-/])[^\s;|&(\"'`/]++(?=[ \t]|$))?)*"
+_RUN_UP = (r"(?:[ \t]*(?<![^\s;|&(`{])(?:[A-Za-z_]\w*=" + _PART + r"*+"
+           r"|(?:then|do|else|elif|if|while|until)(?!" + _PART + r")"
+           r"|(?:/[\w./-]*/)?(?:sudo|doas|env|time|nohup|nice|ionice|setsid|stdbuf|exec|command|xargs)(?!" + _PART + r")" + _OPTIONS +
+           r"|(?:/[\w./-]*/)?(?:timeout|ssh|(?:docker|podman|nerdctl)(?:[ \t]+compose)?[ \t]+exec|docker-compose[ \t]+exec)"
+           + _OPTIONS + r"[ \t]+(?!-)" + _PART + r"++"
+           r"|(?:kubectl|oc)[ \t]+(?:(?!--[ \t])" + _PART + r"++[ \t]+)*+--(?=[ \t]|$)))*$")
+# Each way in starts with a character of its own, so that a search skips from one such character to the next. The
+# start of the text is tried apart: as one more way in, it made the search try every character.
+_BEFORE_A_PROGRAM = re.compile(r"(?:;|\||&|\(|`|\{|\n|sudo(?<![\w-]sudo))" + _RUN_UP)
+_AT_THE_START = re.compile(_RUN_UP)
+_LONGEST_RUN_UP = 300   # characters of such words before a program that are looked at
+
+
+def _is_command_word(text: str, at: int, end: int) -> bool:
     """True when the name at `at` is a word of its own, or the end of a path that stands where a command begins.
 
-    /var/lib/mysql in `find /var/lib/mysql -print` is neither, and nor is https in https://host.
+    /var/lib/mysql in `find /var/lib/mysql -print` is neither, and nor is https in https://host. The name ends at
+    `end`. A quote there closes a path in quotes, which begins at the quote that opens it: "/opt/my tools/curl".
     """
+    quote = text[end] if text[end] in "\"'" else ""
     if not at:
-        return True
+        return not quote
     before = text[at - 1]
     if before not in "/\\":
-        return not (before.isalnum() or before in "_.$~-")
-    while at and not (text[at - 1].isspace() or text[at - 1] in ";|&(\"'`"):
-        at -= 1
+        return not quote and not (before.isalnum() or before in "_.$~-")
+    if quote:
+        opened = text.rfind(quote, 0, at)
+        if opened < 0 or text.find("\n", opened, at) >= 0:
+            return False
+        at = opened
+    else:
+        while at and not (text[at - 1].isspace() or text[at - 1] in ";|&(\"'`"):
+            at -= 1
     while at and text[at - 1] in " \t":
         at -= 1
-    return not at or text[at - 1] in ";|&(`\n" or bool(re.search(r"(?<![\w-])sudo$", text[max(0, at - 5):at]))
+    if not at or text[at - 1] in ";|&(`{\n":
+        return True
+    lo = at - _LONGEST_RUN_UP
+    return bool(_BEFORE_A_PROGRAM.search(text, max(0, lo), at)) or (lo <= 0 and bool(_AT_THE_START.match(text, 0, at)))
 
 
 def _commands(rx: re.Pattern, text: str):
     """The matches of a command-line pattern whose first word is a command word."""
     pos = 0
     while m := rx.search(text, pos):
-        ok = _is_command_word(text, m.start())
+        ok = _is_command_word(text, m.start(), m.end("command"))
         pos = max(m.end(), m.start() + 1) if ok else m.start() + 1
         if ok:
             yield m
@@ -289,6 +343,9 @@ def _commands(rx: re.Pattern, text: str):
 _REDACTIONS: list[tuple[re.Pattern, str, tuple[tuple[str, ...], ...]]] = [(re.compile(rx), label, needs) for rx, label, needs in [
     (r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
     (r"\b[sr]k_test_[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
+    # The two at the places of _GLUED as well, the start first: these are searched for over the whole text
+    ("eyJ" + _after("eyJ") + r"[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", "JWT", (("eyj",),)),
+    ("[sr]k_test_" + _after("[sr]k_test_") + r"[A-Za-z0-9]{20,}", "Stripe test key", (("k_test_",),)),
     # Authorization: Bearer x, "Authorization": "Bearer x", and a bearer token wherever it stands
     (r"(?i)\bauthorization\\?[\"']?\s*[:=]\s*\\?[\"']?(?:bearer|basic|token)\s+(?P<v>[^\s\"'\\]+)", "", (("authorization",),)),
     # Authorization: x and Authorization: ApiKey x, when x is long enough to be a token and not a word of prose
@@ -381,12 +438,24 @@ _V010_KEYED_NEEDS = ("pass", "secret", "token", "key")
 
 
 def find_secrets(text: str) -> list[tuple[str, str]]:
-    """(kind, fingerprint) for each credential-shaped value. The value itself is never returned."""
-    out = []
+    """(kind, fingerprint) for each credential-shaped value. The value itself is never returned.
+
+    A twin's match that runs on into a token its shape found is that token, which is reported as the shape found it.
+    """
+    out, found = [], {}
     for kind, rx in SECRET_SHAPES:
+        spans, k = found.get(kind), 0           # what the shape found, when rx is its twin
+        mine = []
         for m in _shape_matches(kind, rx, text):
+            if spans is not None:
+                while k < len(spans) and spans[k][1] <= m.start():
+                    k += 1
+                if k < len(spans) and spans[k][0] < m.end():
+                    continue
+            mine.append(m.span())
             value = m.material if isinstance(m, _Found) else m.group(0)
             out.append((kind, hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]))
+        found.setdefault(kind, mine)
     return out
 
 
@@ -398,6 +467,11 @@ def redact(text: str) -> str:
     is replaced, nothing finds its body. And main's own patterns are part of the union, so a report never shows a
     value that main's reports hid, whatever a newer pattern decides.
     """
+    return _leave_out(text, _hidden(text))
+
+
+def _hidden(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, kind) of what redact() leaves out of text."""
     low = _lower(text)
     spans = _hidden_v010(text, low)
     for kind, rx in SECRET_SHAPES:
@@ -410,12 +484,39 @@ def redact(text: str) -> str:
             a, b = m.span("v") if hidden else m.span()
             if hidden:
                 b = _bare_end(text, a, b)
-            if not _points_elsewhere(text, a, b):
+            if not _points_elsewhere(text, a, b) or "command" in rx.groupindex and _in_single_quotes(text, a, b):
                 spans.append((a, b, label))
     if _held(low, _KEYED_NEEDS):
         for start, mid, end in _KEYED.finditer(text):
             spans.extend(_named_value(text, start, mid, _bare_end(text, mid, end)))
-    return _leave_out(text, spans)
+    return spans
+
+
+_AFTER_A_CUT = 1_000    # characters after a cut that are redacted with what is kept
+
+
+def redact_start(text: str, width: int, lead: str = "") -> str:
+    """lead and the first `width` characters of text, redacted, and nothing of what comes after them.
+
+    Cut first, a token loses the end it is known by. So the next 1,000 characters are redacted with what is kept, and
+    a match that runs on past the cut is left out up to it: a token of fixed length is found wherever it begins (the
+    longest, a DigitalOcean token, takes 71 characters). A label can be shorter than what it stands for, so the text
+    is cut by its own characters, not by the redacted ones: what lies after the cut is never shown. And what a report
+    leaves out of lead and the cut text, as they stand and with their white space run together as clip() runs it, is
+    left out as well, so a report of this shows nothing that a report of the cut text hid.
+    """
+    head = lead + text[:width]
+    spans = _hidden(head)
+    spans += [(len(lead) + a, len(lead) + min(b, width), label) for a, b, label in _hidden(text[:width + _AFTER_A_CUT])
+              if a < width]
+    words = list(re.finditer(r"\S+", head))
+    at: list[int] = []                          # where in head each character of the words run together stands
+    for k, word in enumerate(words):
+        if k:
+            at.append(words[k - 1].end())       # the space that stands for the white space between two words
+        at.extend(range(word.start(), word.end()))
+    spans += [(at[a], at[b - 1] + 1, label) for a, b, label in _hidden(" ".join(w.group() for w in words)) if b > a]
+    return _leave_out(head, spans)
 
 
 # What a shell runs next: a command after ;, &, | and the like. A substitution, a group, a path, a program that is
@@ -424,8 +525,10 @@ def redact(text: str) -> str:
 _KNOWN_COMMAND = (r"(?:sudo|doas|env|exec|eval|source|sh|bash|zsh|dash|ksh|fish|cmd|pwsh|powershell|iex|python[\d.]*|perl|ruby|"
                   r"node|php|curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|rm|dd|tee|cat|base64|xxd|openssl|"
                   r"nslookup|dig|printenv|crontab|at|nohup)(?:\.exe)?")
-_NEW_COMMAND = re.compile(r"[;&|]{1,2}(?:\$\(|`|[({]|(?:\.{0,2}|~)/[\w.+/-]|(?i:" + _KNOWN_COMMAND + r")(?![\w.+=:@/-])|"
-                          r"[A-Za-z_][\w.+-]+(?:[ \t]+\S|[;&|]{1,2}[A-Za-z_./~$`(][\w./-]))")
+# After a single | a word that is no known program is taken for more of the value: `PASSWORD=abc|def # rotate me` is a
+# password with a | in it, which version 0.1.0 hid.
+_NEW_COMMAND = re.compile(r"[;&|]{1,2}(?:\$\(|`|[({]|(?:\.{0,2}|~)/[\w.+/-]|(?i:" + _KNOWN_COMMAND + r")(?![\w.+=:@/-]))|"
+                          r"(?!\|[^|&])[;&|]{1,2}(?:[A-Za-z_][\w.+-]+(?:[ \t]+\S|[;&|]{1,2}[A-Za-z_./~$`(][\w./-]))")
 _BARE_STOPS = re.compile(r"""[;&|"'\\]""")
 
 
@@ -455,6 +558,16 @@ def _bare_end(text: str, start: int, end: int) -> int:
             at = close + 1
         elif at - 1 > start and _NEW_COMMAND.match(text, at - 1):
             return at - 1
+
+
+def _in_single_quotes(text: str, a: int, b: int) -> bool:
+    """True when the word of a command line that holds a..b opens with a single quote, or has one right before the
+    value: mysql -p'$ecret', curl -u 'bob:$ecret'. A shell fills in nothing there, so a $ is part of the password."""
+    start = a
+    while start and not text[start - 1].isspace() and a - start < 200:
+        start -= 1
+    quote = re.search("[\"']", text[start:b])
+    return bool(quote) and quote.group() == "'" and "$" in text[a:b] and "<redacted" not in text[a:b]
 
 
 def _points_elsewhere(text: str, a: int, b: int) -> bool:
@@ -644,6 +757,7 @@ _SEP = r"[\\/]+"
 _NAME_END = r"(?=$|[\\/\s\"'`<>|,;:)\]}*?&…]|\.(?![\w-]))"
 # Not the host of a URL: https://collect.example is not a folder named collect.example, file:///home/dev is one.
 _NOT_A_HOST = r"(?!(?<=:)[\\/]{2}(?![\\/]))"
+_WRITTEN_OUT = r"(?<=\\[nrt])"
 
 
 def _home_pattern(home: str) -> re.Pattern | None:
@@ -656,15 +770,17 @@ def _home_pattern(home: str) -> re.Pattern | None:
     drive = re.fullmatch(r"([A-Za-z]):", parts[0]) if parts else None
     if drive and len(parts) > 1:
         letter = drive.group(1)
-        # C:\Users\dev at the start of a word, and glued to a flag: -IC:\Users\dev\include
-        head = rf"(?:(?:(?<![A-Za-z0-9])|(?<=(?<![\w-])-[A-Za-z])){letter}:{_SEP}|(?<![\w.~\\/-])/(?:mnt/)?{letter}/+)"
+        # C:\Users\dev at the start of a word, glued to a flag (-IC:\Users\dev\include), and after a \n written out
+        head = rf"(?:(?:(?<![A-Za-z0-9])|(?<=(?<![\w-])-[A-Za-z])|{_WRITTEN_OUT}){letter}:{_SEP}|(?:(?<![\w.~\\/-])|{_WRITTEN_OUT})/(?:mnt/)?{letter}/+)"
         return re.compile(head + _SEP.join(map(re.escape, parts[1:])) + _NAME_END, re.IGNORECASE)
     if drive or not parts:
         return None  # a bare drive or the root is not a home worth hiding
     if home.startswith(("\\\\", "//")):  # a home on a network share
         return re.compile(r"(?<![\w.~\\/-])" + _NOT_A_HOST + r"[\\/]{2,}" + _SEP.join(map(re.escape, parts)) + _NAME_END,
                           re.IGNORECASE)
-    return re.compile(_NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
+    # A run of slashes is tried from its first slash, and after a colon from its second too, as _NOT_A_HOST can stop
+    # the first. A later slash of the run never starts the first match: tried from each, 400 KB of slashes took minutes.
+    return re.compile(r"(?<![^:]/)" + _NOT_A_HOST + "/+" + "/+".join(map(re.escape, parts)) + _NAME_END)
 
 
 def _path_key(path: str) -> tuple[str, bool]:

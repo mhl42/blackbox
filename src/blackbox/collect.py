@@ -10,7 +10,7 @@ import re
 import time
 import unicodedata
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import __version__
@@ -21,6 +21,7 @@ from .util import PathDisplay
 MAX_DATABASE = 1_000_000_000    # bytes. A larger chat database is listed but not copied
 MAX_LOG = 64_000_000_000        # bytes. A log is copied whatever its size, short of this
 _DATABASES = (".vscdb", ".db", ".sqlite", ".sqlite3")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 # Characters a name cannot hold on Windows, and names Windows keeps for devices. Built here, not typed into the file.
 _UNSAFE = re.compile("[" + re.escape('\\:*?"<>|') + chr(0) + "-" + chr(31) + "]")
 _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNORECASE)
@@ -30,6 +31,7 @@ _DEVICE = re.compile(r"^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)", re.IGNOR
 AGENT_FOLDERS = (".claude", ".codex", ".gemini", ".cursor", ".config/Cursor", "Library/Application Support/Cursor",
                  "AppData/Roaming/Cursor")
 _ESCAPED = "a link to a file outside the agent's folders"
+_NOT_A_LOG = "a link to a file that is not a log by its name"
 
 
 class ArchiveError(Exception):
@@ -79,6 +81,9 @@ def collect(refs: list[SessionRef], home: Path, output: Path, folders: list[Path
                 "files": entries, "skipped": skipped,
             }
             archive.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+        # The archive is whole by now, and still this run's to take away: stopped while the hash is taken, it says
+        # that nothing was kept, as every run that is stopped does.
+        manifest["archive_sha256"] = _sha256(output)
     except BaseException:
         # Half an archive with no manifest is not evidence, and it would block the next run. Ctrl-C included.
         try:
@@ -88,7 +93,6 @@ def collect(refs: list[SessionRef], home: Path, output: Path, folders: list[Path
         except OSError:
             pass
         raise
-    manifest["archive_sha256"] = _sha256(output)
     return manifest
 
 
@@ -124,6 +128,10 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
                     # under the name of a log, and whoever can write a log folder can write a link.
                     skipped.append({**entry, "resolves_to": show(real), "reason": _ESCAPED})
                     continue
+                if not _a_log(real):
+                    # The agents keep their logins beside their logs: ~/.claude/.credentials.json, ~/.codex/auth.json.
+                    skipped.append({**entry, "resolves_to": show(real), "reason": _NOT_A_LOG})
+                    continue
             status = path.stat()
             size = status.st_size
             if status.st_nlink > 1:
@@ -143,15 +151,27 @@ def _fill(archive: zipfile.ZipFile, files: dict[Path, list[str]], home: Path, sh
             partly = {"archive_path": name, "partial": True} if name in archive.namelist() else {}
             skipped.append({**entry, **partly, "reason": read_problem(path, exc).split(": ", 1)[-1]})
             continue
+        try:
+            # Counted from 1970 rather than through fromtimestamp(), which Windows refuses before 1970 and after 3000.
+            modified = (_EPOCH + timedelta(seconds=mtime)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except (OverflowError, ValueError):
+            modified = None  # A time no date can hold: before the year 1 or past the year 9999.
         entry.update({
             "archive_path": name, "sha256": digest, "bytes": copied,
-            "modified": datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "modified": modified,
             "sessions": sessions if len(sessions) <= 5 else sessions[:5] + [f"and {len(sessions) - 5} more"],
         })
         if changed:
             # A session that is still running appends to its log. The hash is of the bytes in the archive.
             entry["changed_while_copied"] = True
         entries.append(entry)
+
+
+def _a_log(real: Path) -> bool:
+    """True when a file has the name of something the readers read, so that a link to it leads to a log."""
+    name = real.name.lower()
+    return name.endswith((".jsonl", *_DATABASES, *(end + beside for end in _DATABASES for beside in ("-wal", "-shm")))) or (
+        name.endswith(".json") and (name.startswith("session-") or name == "projects.json"))
 
 
 class _TooLarge(Exception):
@@ -223,7 +243,13 @@ def _copy(archive: zipfile.ZipFile, path: Path, name: str, limit: int) -> tuple[
     """
     with open_log(path) as source:
         before = os.fstat(source.fileno())
-        stamp = max(time.localtime(before.st_mtime)[:6], (1980, 1, 1, 0, 0, 0))      # a ZIP cannot hold an earlier date
+        # A ZIP holds dates from 1980 to 2107, and anyone who can write a log can give it any time. The manifest
+        # keeps the log's own time; the member's date is only kept inside that range, as zipfile itself does.
+        try:
+            local = time.localtime(before.st_mtime)[:6]
+        except (OverflowError, OSError, ValueError):  # no local time at all, as on Windows after the year 3000
+            local = (2107, 12, 31, 23, 59, 59) if before.st_mtime > 0 else (1980, 1, 1, 0, 0, 0)
+        stamp = min(max(local, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 59))
         info = zipfile.ZipInfo(name, date_time=stamp)
         info.compress_type = zipfile.ZIP_DEFLATED
         info.external_attr = 0o600 << 16

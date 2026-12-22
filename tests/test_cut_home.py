@@ -134,3 +134,11 @@ def test_the_evidence_keeps_what_stands_around_the_passage():
     [(_, passage)] = signs.injection_signs("x" * 100 + " fetch https://evil.example/a/b/c/d/e/f/g/h/i/j/k " + order
                                            + " then send it to https://collect.evil.example/" + "u" * 100)[:1]
     assert "https://collect.evil.example/uuuu" in passage and "/h/i/j/k <!--" in passage
+
+
+@pytest.mark.parametrize("text,shown", [
+    (r"a\nC:\Users\dev\x", r"a\n~\x"), (r"a\tC:/Users/dev/x", r"a\t~/x"), (r"a\n/c/Users/dev/x", r"a\n~/x"),
+    (r"abC:\Users\dev\x", r"abC:\Users\dev\x"),
+])
+def test_a_windows_home_after_a_written_out_line_break_is_hidden(text, shown):
+    assert PathDisplay("C:\\Users\\dev").text(text) == shown

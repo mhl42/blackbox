@@ -222,6 +222,54 @@ def test_a_log_that_is_not_a_readable_file(home, what):
     assert ("it is not a regular file" in out) is (what != "no permission")
 
 
+# A time that has no local time
+
+@pytest.mark.parametrize("stamp,zone,forms", [
+    ("9999-12-31T23:59:59Z", "JST-9", ["9999-12-31 23:59 UTC"]),    # nine hours on is past the last day a date can hold
+    ("0001-01-01T00:00:00Z", "EST5", ["1-01-01 00:00 UTC"]),        # five hours back is before the first
+    # Windows has no local time before 1970. Where there is one, the time is shown as any other.
+    ("1960-06-01T00:00:00Z", "JST-9", ["1960-06-01 00:00 UTC", "1960-06-01 09:00"]),
+])
+def test_a_time_with_no_local_time_is_shown_in_utc_and_stops_no_report(home, monkeypatch, stamp, zone, forms):
+    """One such line in one log ended `scan`, `scan --verbose` and `list` with a traceback, for every session.
+
+    The zone is set for the process that run_cli() starts, written as POSIX and Windows both read it, so the
+    result does not depend on where the machine is. On Windows none of these times has a local time.
+    """
+    fx.claude_clean(home)
+    t = fx.Claude(str(home / "code" / "shop")).prompt("go").tool("Bash", {"command": "rm -rf ~/"})
+    fx.jsonl(home / ".claude" / "projects" / "-code-shop" / f"{fx.SID}.jsonl", [{**row, "timestamp": stamp} for row in t.rows])
+    monkeypatch.setenv("TZ", zone)
+    out = {}
+    for argv in (["list"], ["scan"], ["scan", "--verbose"], ["timeline", "3f2a"], ["list", "--utc"]):
+        done = run_cli(home, *argv, "--since", "all")
+        assert done.returncode == 0 and done.stderr == b"", (argv, done.stderr.decode("utf-8", "replace"))
+        out[" ".join(argv)] = done.stdout.decode("utf-8").replace(" 0001-", " 1-")     # year 1, as either system writes it
+    there = "2026-12-08 23:01" if zone == "JST-9" else "2026-12-08 09:01"       # 14:01 UTC, where the machine is
+    assert f"Claude Code  aaaa0000  {there}  " in out["list"], "the session beside it, in local time as before"
+    form = next((f for f in forms if f"Claude Code  3f2a91c0  {f}  under 1m  " in out["list"]), "")
+    assert form, out["list"]
+    in_utc = form.endswith(" UTC")
+    assert f"3f2a91c0  {form}  under 1m" in out["scan"] and "1 session with no findings" in out["scan"]
+    assert f"- When: {form} to {form.split(' ', 1)[1]} (under 1m)" in out["scan --verbose"]
+    assert f"- When: {there} to " in out["scan --verbose"] and "Times are local." in out["scan --verbose"]
+    assert (" UTC  command  rm -rf ~/" in out["timeline 3f2a"]) is in_utc
+    assert f"3f2a91c0  {forms[0][:-4]}  " in out["list --utc"] and "UTC" not in out["list --utc"], \
+        "with --utc every time is UTC, and none is marked"
+
+
+@pytest.mark.parametrize("since,zone,shown", [("0001-01-01", "EST5", "1-01-01 00:00 UTC"),
+                                              ("9999-12-31T23:59:59Z", "JST-9", "9999-12-31 23:59 UTC")])
+def test_a_since_date_with_no_local_time_is_shown_in_utc(home, monkeypatch, since, zone, shown):
+    """The report says since when it reads. A date typed after --since that has no local time ended every command."""
+    fx.claude_clean(home)
+    monkeypatch.setenv("TZ", zone)
+    for argv in (["list"], ["scan"]):
+        done = run_cli(home, *argv, "--since", since)
+        assert done.returncode == 0 and done.stderr == b"", (argv, done.stderr.decode("utf-8", "replace"))
+    assert f"since {shown} · " in done.stdout.decode("utf-8").replace(" since 0001-", " since 1-")
+
+
 # Exit status
 
 def test_exit_status(home, capsys):
@@ -674,6 +722,21 @@ def test_a_shortener_gives_up_on_what_is_not_a_line(monkeypatch):
     assert short.line() is None and short.failed
 
 
+def test_a_text_of_escapes_is_shortened_in_little_memory(monkeypatch):
+    """A line of 65 MB of \\n escapes took 3.7 GB: the pattern kept something for each escape, to go back to."""
+    import tracemalloc
+    monkeypatch.setattr(common, "MAX_TEXT", 1000)
+    short = common._Shortener()
+    tracemalloc.start()
+    try:
+        short.feed(b'{"pad": "' + b"\\n" * 1_000_000 + b'", "short": "kept whole"}\n')
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert json.loads(short.line())["short"] == "kept whole" and short.cut == 1
+    assert peak < 10_000_000, f"{peak:,} bytes"
+
+
 def test_a_line_under_a_uuid_used_before_is_read_and_noted(home, capsys):
     """The second line carried the first one's uuid, and was dropped without a word."""
     rows = fx.Claude("/home/u/code/other", sid=SID2).prompt("go").tool("Bash", {"command": EVIL}, "ok").rows
@@ -692,3 +755,14 @@ def test_a_copy_of_a_line_is_still_read_once(home):
     fx.jsonl(home / ".claude" / "projects" / "-code-other" / f"{SID2}.jsonl", rows + rows)
     session = sources.parse(sources.discover(home, {}, ["claude"])[0])
     assert [e.text for e in session.events if e.kind == COMMAND] == ["ls"] and not session.notes
+
+
+def test_an_error_of_its_own_is_not_the_status_of_a_finding(home, monkeypatch, capsys):
+    from blackbox import cli
+
+    def fails(args):
+        raise RuntimeError("\x1b[2Jtext of a log")
+    monkeypatch.setattr(cli, "_select", fails)
+    assert cli.main(["scan", "--home", str(home), "--fail-on", "low"]) == 2
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err and "stopped by an error" in err and "\x1b" not in err

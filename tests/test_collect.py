@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
@@ -65,6 +66,61 @@ def test_the_hash_is_of_the_copy_even_when_the_log_grows(home, tmp_path, capsys,
     assert entry["changed_while_copied"] is True and "changed while it was copied" in out
     assert code == 0, "a log that grew is still a whole copy of what was read"
     assert "changed_while_copied" not in next(e for e in manifest["files"] if e is not entry)
+
+
+def test_a_log_dated_past_what_a_zip_can_hold_is_still_collected(home, tmp_path, capsys):
+    """A ZIP holds dates up to 2107. One log with a later time, which whoever writes the log can set, kept the
+    whole archive from being written."""
+    log = fx.claude_incident(home)
+    when = datetime(2200, 6, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(log, (when, when))
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] == "2200-06-01T00:00:00Z", "the manifest keeps the log's own time"
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (2107, 12, 31, 23, 59, 58)  # a ZIP keeps even seconds
+        assert z.read(entry["archive_path"]) == log.read_bytes()
+    assert code == 0
+
+
+def test_a_log_dated_before_1970_keeps_its_time_in_the_manifest(home, tmp_path, capsys):
+    """Windows gives no time before 1970 through fromtimestamp() or localtime(); the log is copied all the same."""
+    log = fx.claude_incident(home)
+    when = datetime(1960, 6, 1, tzinfo=timezone.utc).timestamp()
+    os.utime(log, (when, when))
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] == "1960-06-01T00:00:00Z"
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (1980, 1, 1, 0, 0, 0)
+    assert code == 0
+
+
+def test_a_log_dated_past_what_any_date_can_hold_is_still_collected(home, tmp_path, capsys, monkeypatch):
+    """A file system such as tmpfs or NTFS keeps times past the year 9999, where no date (and on Windows no
+    local time after the year 3000) can be made. Such a log is still copied; the manifest says the time is unknown."""
+    log = fx.claude_incident(home)
+    real_fstat = collect_module.os.fstat
+
+    def far_future(fd):
+        status = real_fstat(fd)
+        if os.path.samestat(status, os.stat(log)):
+            fields = list(status)
+            fields[8] = 320_000_000_000  # st_mtime, in the year 12110
+            return os.stat_result(fields, {"st_mtime": 320_000_000_000.0})
+        return status
+
+    monkeypatch.setattr(collect_module.os, "fstat", far_future)
+    archive = tmp_path / "evidence.zip"
+    code, manifest, out = collected(capsys, home, archive)
+    entry = next(e for e in manifest["files"] if e["archive_path"].endswith(log.name))
+    assert entry["modified"] is None
+    with zipfile.ZipFile(archive) as z:
+        assert z.getinfo(entry["archive_path"]).date_time == (2107, 12, 31, 23, 59, 58)
+        assert z.read(entry["archive_path"]) == log.read_bytes()
+    assert code == 0
 
 
 @pytest.mark.parametrize("path,home,name", [
@@ -358,6 +414,25 @@ def test_ctrl_c_leaves_no_half_archive(home, tmp_path, capsys, monkeypatch):
     assert code == 0, "the next run is not blocked"
 
 
+def test_ctrl_c_while_the_archive_is_hashed_leaves_no_archive(home, tmp_path, capsys, monkeypatch):
+    """The archive is whole by then. It stayed on disk, blackbox said it was not kept, and the next run was refused."""
+    fx.claude_clean(home)
+    out = tmp_path / "e.zip"
+
+    def interrupted(path):
+        assert zipfile.is_zipfile(path), "the hash is taken of an archive that is finished"
+        raise KeyboardInterrupt
+    monkeypatch.setattr(collect_module, "_sha256", interrupted)
+    with pytest.raises(SystemExit) as stop:
+        main(["collect", "--since", "all", "--home", str(home), "-o", str(out)])
+    assert stop.value.code == 130 and not out.exists()
+    assert f"{out} was not kept" in capsys.readouterr().err
+    monkeypatch.undo()
+    code, _, text = collected(capsys, home, out)
+    assert code == 0, "the next run is not blocked"
+    assert hashlib.sha256(out.read_bytes()).hexdigest() in text, "and the hash it prints is that of the file"
+
+
 @pytest.mark.skipif(not POSIX, reason="Windows does not let a file that is open be replaced")
 def test_a_failed_run_takes_away_its_own_file_and_nothing_else(home, tmp_path, capsys, monkeypatch):
     """If something else takes the path while the archive is written, it is not this run's to remove."""
@@ -455,6 +530,42 @@ def test_a_run_that_is_told_to_end_leaves_no_half_archive(home, tmp_path, name):
     assert not archive.exists() and b"was not kept" in err and b"Traceback" not in err
 
 
+@pytest.mark.skipif(not POSIX, reason="Windows ends a process without telling it")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_run_that_is_told_to_end_while_the_archive_is_hashed_leaves_no_archive(home, tmp_path, name):
+    """The same, in the last moment of a run: the archive is written, and its hash is being taken."""
+    import signal
+    import time
+    fx.claude_clean(home)
+    archive, reached = tmp_path / "evidence.zip", tmp_path / "reached"
+    # The hash of a small archive is taken faster than a signal can be aimed at it. So the run says when it has
+    # come to the hash, and waits there to be stopped.
+    code = ("import sys, time\n"
+            "from pathlib import Path\n"
+            "from blackbox import collect\n"
+            "from blackbox.cli import main\n"
+            "def waits(path):\n"
+            "    Path(sys.argv[1]).touch()\n"
+            "    time.sleep(120)\n"
+            "collect._sha256 = waits\n"
+            "sys.exit(main(sys.argv[2:]))\n")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parents[1] / "src"), PYTHONIOENCODING="utf-8")
+    run = subprocess.Popen([sys.executable, "-c", code, str(reached), "collect", "--since", "all", "--home", str(home),
+                            "-o", str(archive)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        waited = time.monotonic()
+        while not reached.exists() and run.poll() is None and time.monotonic() - waited < 60:
+            time.sleep(0.01)
+        assert reached.exists() and zipfile.is_zipfile(archive), "the archive was whole when its hash was asked for"
+        run.send_signal(getattr(signal, name))
+        out, err = run.communicate(timeout=60)
+    finally:
+        if run.poll() is None:
+            run.kill()
+    assert run.returncode == 128 + getattr(signal, name), (run.returncode, err)
+    assert not archive.exists() and b"was not kept" in err and b"Traceback" not in err
+
+
 @pytest.mark.parametrize("logged", ["/etc", "/", "/home", "/Users", "/usr/bin", "C:\\", "C:\\Windows\\System32", "",
                                     "/home/dev/../../etc", "/var/lib", "~", "relative/home/dev", "/home/dev\n/etc"])
 def test_a_manifest_cannot_make_any_folder_look_like_home(tmp_path, capsys, logged):
@@ -502,3 +613,19 @@ def test_names_that_one_system_takes_for_the_same_stay_apart(names):
     for name in made:
         name.encode("utf-8")                    # no half of a pair
         assert "\\" not in name, "a backslash is a folder to Windows"
+
+
+@pytest.mark.skipif(not POSIX, reason="needs links")
+@pytest.mark.parametrize("login", [".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json"])
+def test_a_link_to_an_agents_own_login_is_not_copied(home, tmp_path, capsys, login):
+    fx.write(home / login, '{"accessToken":"made-up-login"}')
+    folder = home / ".claude" / "projects" / "-code-shop"
+    fx.write(folder / "real.jsonl", '{"type":"user","sessionId":"real","message":{"content":"hi"}}\n')
+    os.symlink(home / login, folder / "s1.jsonl")
+    out = tmp_path / "evidence.zip"
+    assert main(["collect", "--since", "all", "--home", str(home), "-o", str(out)]) == 2
+    with zipfile.ZipFile(out) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert not any(b"made-up-login" in archive.read(name) for name in archive.namelist())
+    assert [e["resolves_to"] for e in manifest["skipped"]] == [f"~/{login}"]
+    assert [e["original"].rsplit("/", 1)[-1] for e in manifest["files"]] == ["real.jsonl"]

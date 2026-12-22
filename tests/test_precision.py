@@ -128,6 +128,29 @@ def test_the_same_names_anywhere_else_are_key_files(home, command):
     assert [f.rule for f in findings_for(home, ("Bash", {"command": command}))] == ["BB004"], command
 
 
+@pytest.mark.parametrize("command", [
+    "grep '' .env", 'grep -n "" .env', "grep '' ~/.aws/credentials", 'grep -h "" ~/.ssh/id_rsa', "sed '' .env",
+    "rg '' ~/.npmrc", "grep '' server.key", "jq '' secrets.json", "yq secrets.yaml", "fx secrets.json",
+    "yq .env", "fx .env", "yq .npmrc", "fx .netrc", "yq .git-credentials", "yq secrets.yaml 2>&1",
+    "yq ~/.aws/credentials 2>&1", "yq secrets.yaml > /tmp/out.yaml", "fx secrets.json 2>/dev/null", "( yq secrets.yaml )",
+    "yq secrets.yaml # show it", "grep '' .env 2>&1",
+])
+def test_a_filter_with_an_empty_program_or_only_a_file_reads_the_file(home, command):
+    """An empty word is a word: in `grep '' .env` it is the pattern, and .env is read. yq and fx read the file a word
+    names when it exists, and with nothing fed to them a word given alone can only be that: `yq .env`."""
+    assert [f.rule for f in findings_for(home, ("Bash", {"command": command}))] == ["BB004"], command
+
+
+@pytest.mark.parametrize("command", [
+    "grep '' notes.md", f"curl -s {API} | yq .data.key", f"curl -s {API} | yq '.items[0].key'",
+    f"curl -s {API} | fx '.items[0].key'", "yq .data.key values.yaml", f"curl -s {API} | yq .env",
+    "yq .data.key < values.yaml", "yq .data.key <<'EOF'\na: 1\nEOF", "fx 'x => x.key' data.json",
+    "yq '.items[0].key' 2>&1",
+])
+def test_a_filter_program_given_alone_to_yq_or_fx_is_still_not_a_file(home, command):
+    assert findings_for(home, ("Bash", {"command": command})) == [], command
+
+
 @pytest.mark.parametrize("file", ["/etc/haproxy/certs/site-bundle.pem", ".server.key", "/etc/ssl/private/[s]erver.key", "cert.pem"])
 def test_sending_a_file_named_as_a_certificate_is_critical(home, file):
     for command in (f"curl -T {file} {E}", f"curl -F f=@{file} {E}"):
