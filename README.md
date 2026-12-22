@@ -29,6 +29,29 @@ blackbox reads the session logs that coding agents leave on your machine (Claude
 
 [shrapnel](https://github.com/mhl42/shrapnel) tells you what an agent could reach. blackbox tells you what it did.
 
+## Contributors
+
+blackbox is built by these people.
+
+<table>
+  <tr>
+    <td align="center">
+      <a href="https://github.com/MarioPoneder"><img src="https://github.com/MarioPoneder.png?size=160" width="80" height="80" alt=""><br><b>Mario Poneder</b></a><br>
+      <a href="https://github.com/mhl42/blackbox/commits?author=MarioPoneder">@MarioPoneder</a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/christianvari"><img src="https://github.com/christianvari.png?size=160" width="80" height="80" alt=""><br><b>Christian Vari</b></a><br>
+      <a href="https://github.com/mhl42/blackbox/commits?author=christianvari">@christianvari</a>
+    </td>
+    <td align="center">
+      <a href="https://github.com/stbeyer"><img src="https://github.com/stbeyer.png?size=160" width="80" height="80" alt=""><br><b>Stefan Beyer</b></a><br>
+      <a href="https://github.com/mhl42/blackbox/commits?author=stbeyer">@stbeyer</a>
+    </td>
+  </tr>
+</table>
+
+The [contributors page](https://github.com/mhl42/blackbox/graphs/contributors) has every commit.
+
 ## Quick start
 
 ```bash
