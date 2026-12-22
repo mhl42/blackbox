@@ -82,7 +82,7 @@ The archive is not redacted. It holds everything the agents saw, secrets include
 The default output, from the fixtures in `tests/fixtures.py`:
 
 ```text
-blackbox 0.2.0: 3 sessions in total · 2 critical, 9 high, 4 medium
+blackbox 0.3.0: 3 sessions in total · 2 critical, 9 high, 4 medium
 Not all of the logs could be read. 1 gap is listed at the end, and this report says nothing about what is in it.
 
 Claude Code  3f2a91c0  2026-12-08 14:01  21m  ~/code/shop
