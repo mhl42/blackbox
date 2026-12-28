@@ -271,21 +271,28 @@ def _posix_words(command: str) -> list[str]:
         return re.findall(r"[;&|]+|[<>]+|[^\s;&|<>]+", command)
 
 
-def _windows_words(command: str, cmd: bool = False) -> list[str]:
+def _windows_words(command: str, cmd: bool = False, bare: bool = False) -> list[str]:
     """Words of a PowerShell or cmd line. A backslash is part of a path. ` and ^ escape, quotes group.
 
     With `cmd`, a single quote is a character like any other, as cmd takes it: what stands between two of them is
-    split at |, &, < and > and at white space, and a bracket there is only a character."""
+    split at |, &, < and > and at white space, and a bracket there is only a character.
+
+    With `bare`, the redirections of output are left out with the file they name, and so are comments, which cmd does
+    not have."""
     words: list[str] = []
     word: list[str] = []
     quote, i, n = "", 0, len(command)
     variable = False        # the word so far is $name: kept as it is read, since a join at every = takes minutes
 
+    target = False          # with `bare`: the next word is the file a redirection names
+
     def end() -> None:
-        nonlocal variable
+        nonlocal variable, target
         variable = False
         if word:
-            words.append("".join(word))
+            if not target:
+                words.append("".join(word))
+            target = False
             word.clear()
 
     single = False          # between two single quotes that are only characters
@@ -307,6 +314,9 @@ def _windows_words(command: str, cmd: bool = False) -> list[str]:
             else:
                 word.append(c)
                 i += 1
+        elif bare and not cmd and c == "#" and not word and not command.startswith("#>", i):
+            i = command.find("\n", i)
+            i = n if i < 0 else i
         elif c == "#" and not word and bound < 0 and not command.startswith("#>", i):
             bound = command.find("\n", i)                   # in cmd # is a word like any other, and what follows an
             bound = n if bound < 0 else bound               # & after it runs: the line is read on as commands
@@ -334,10 +344,12 @@ def _windows_words(command: str, cmd: bool = False) -> list[str]:
         elif c in "\n(){}":
             single = False
             end()
+            target = False
             words.append(";")                               # a new command starts inside brackets too
             i += 1
         elif c in ";|&":
             end()
+            target = False
             j = i
             while j < n and command[j] in ";|&":
                 j += 1
@@ -356,6 +368,10 @@ def _windows_words(command: str, cmd: bool = False) -> list[str]:
                 j += 1
             if command[i:j] == ">" and command[j:j + 1] == "|":
                 j += 1                                      # >| as a POSIX shell writes it: still a write to a file
+            if bare and c == ">":
+                target = command[j:j + 1] != "&"
+                i = j if target else j + 2                  # 2>&1 names a stream, not a file
+                continue
             words.append(command[i:j])
             i = j
         else:
@@ -371,12 +387,14 @@ _REDIRECT = re.compile(r"(?:&>>?|>>|>\||>&|>(?!\())")
 _ORDINARY = re.compile(r"[^\\'\"#$`>&\s\d]+")
 
 
-def _bare(command: str) -> str:
+def _bare(command: str, targets: str = "all") -> str:
     """A POSIX command without its comments and without the redirections of its output, or "" when it has neither.
+    With `targets` "plain", a redirection to a name with a substitution in it stays, and with "none" each does.
 
     `curl ... | sh 2>&1`, `scp dump.sql host:/tmp/ > log` and `env # show` do what they do without them. Each is
-    looked for where the shell would see it: in quotes, in backticks and after a backslash there is none. A target
-    that holds a substitution stays, with its redirection.
+    looked for where the shell would see it: in quotes, in backticks and after a backslash there is none. What a
+    substitution in a target runs goes with it here, and is read from the whole command. Where such a target ends is
+    hard to tell, and what is taken with it by mistake is not read here, so the readings with less left out count too.
     """
     if ">" not in command and "#" not in command:
         return ""
@@ -405,7 +423,7 @@ def _bare(command: str) -> str:
             i = kept = n if end < 0 else end
         elif c == ">" or command.startswith("&>", i):
             m = _REDIRECT.match(command, i)
-            end = _target(command, m.end()) if m else -1
+            end = _target(command, m.end(), targets == "plain") if m and targets != "none" else -1
             if end < 0:
                 i = m.end() if m else i + 1
                 continue
@@ -434,22 +452,48 @@ def _closing(command: str, i: int) -> int:
             return j
 
 
-def _target(command: str, i: int) -> int:
-    """Where the word a redirection names ends, or -1 when there is none or it holds a substitution."""
+def _target(command: str, i: int, plain: bool = False) -> int:
+    """Where the word a redirection names ends, with the substitutions in it, or -1 when there is none. With `plain`,
+    -1 at the first substitution too.
+
+    A quote or a bracket that is never closed takes the rest of the text, as it does for the shell. So no part of
+    the text is gone through twice."""
     n = len(command)
     while i < n and command[i] in " \t":
         i += 1
     start = i
-    while i < n and command[i] not in " \t\r\n;&|<>()":
-        if command[i] == "`" or command.startswith("$(", i):
+    inside: list[str] = []                      # what is open here: a double quote, a bracket, a backtick
+    tick = -1                                   # where in `inside` the backtick is: one ends at the next, whatever is open
+    while i < n:
+        c, last = command[i], inside[-1] if inside else ""
+        if not inside and c in " \t\r\n;&|<>()":
+            break
+        if plain and (c == "`" or command.startswith("$(", i)):
             return -1
-        if command[i] in "'\"":
-            j = _closing(command, i)
-            if command[i] == '"' and ("$(" in command[i:j] or "`" in command[i:j]):
-                return -1
-            i = j
-        else:
-            i += 2 if command[i] == "\\" else 1
+        if c == "\\":
+            i += 1
+        elif c == "'" and last != '"':
+            i = _closing(command, i) - 1
+        elif c == '"':
+            inside.pop() if last == c else inside.append(c)
+        elif c == "`":
+            if tick >= 0:
+                del inside[tick:]
+                tick = -1
+            else:
+                tick = len(inside)
+                inside.append(c)
+        elif command.startswith("$(", i):
+            inside.append("(")
+            i += 1
+        elif c == "(" and last == "(":
+            inside.append("(")
+        elif c == ")" and last == "(":
+            inside.pop()
+        elif c == "#" and last == "(" and command[i - 1] in " \t\n;&|(":
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+        i += 1
     return min(i, n) if i > start else -1
 
 
@@ -1168,17 +1212,26 @@ def _read(facts: CommandFacts, command: str, shell: str, windows: bool, remotes:
 
     interpreter = _programs(facts, parts, shell, windows, both, known_remotes, nested)
     # A redirection or a comment after a command is one more word to it, and can hide what it does: `... | python3 2>&1`,
-    # `scp dump.sql host:/tmp/ > log`, `env # show`. And in cmd a single quote is no quote. So such a command is read a
-    # second time, without them or as cmd reads it, and what that finds is added. The first reading always counts.
-    again: list[str] = []
+    # `scp dump.sql host:/tmp/ > log`, `env # show`. And in cmd a single quote is no quote. So such a command is read
+    # again, without them and as cmd reads it, and what that finds is added. The first reading always counts.
+    readings: list[list[str]] = []
     second = CommandFacts()
     if not windows:
-        bare = _bare(lifted)
-        if bare:
-            again = _aliased(CommandFacts(), _posix_words(bare.replace("\n", " ; ")), [room[0], _ALIAS_ROOM // 10])
-    elif shell == "cmd" and "'" in lifted:
-        again = _windows_words(lifted, cmd=True)
-    if again and again != words:
+        # A quote in a comment (# don't) can pair with a later one and hide a redirection, so one reading keeps those.
+        texts_left = [_bare(lifted, "none")] if "#" in lifted else []
+        texts_left += [_bare(lifted, "plain")] if "$(" in lifted or "`" in lifted else []
+        for bare in dict.fromkeys((*texts_left, _bare(lifted))):
+            if bare:
+                readings.append(_aliased(CommandFacts(), _posix_words(bare.replace("\n", " ; ")), [room[0], _ALIAS_ROOM // 10]))
+    else:
+        as_cmd = shell == "cmd" and "'" in lifted
+        if as_cmd:
+            readings.append(_windows_words(lifted, cmd=True))
+        if ">" in lifted or "#" in lifted and shell != "cmd":
+            readings.append(_windows_words(lifted, cmd=as_cmd, bare=True))
+    for k, again in enumerate(readings):
+        if not again or again == words or again in readings[:k]:
+            continue
         other = _split(again)
         interpreter = _programs(second, other, shell, windows, both, known_remotes, nested) or interpreter
         second.pipe_to_shell = second.pipe_to_shell or _runs_its_input(other) or not prints and any(
